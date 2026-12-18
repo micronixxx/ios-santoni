@@ -1,0 +1,136 @@
+Subject: [PATCH 0259] olive: PM8953 keys from ios-pine (replace topaz sweet_keys)
+
+The santoni tree's sweet_keys.c is the topaz (SM6225/PM6125) variant:
+SPMI arbiter at 0x01c40000, observer at 0x03e00000, Vol+ on PMIC GPIO5.
+On olive (MSM8937 SPMI at 0x0200f000, PM8953 SID0 PON, Vol+ on TLMM
+GPIO91) those apertures are wrong silicon — PON reads never succeed
+(power/vol-down dead; vol-up only surfaced accidentally).
+Port ios-pine 0123's proven SDM439/PM8953 keys implementation
+(arbiter APID search, EXT_READL observer reads of PON RT_STS 0x810,
+TLMM GPIO91 active-low poll thread, sweetkeys=0 gate) under
+ARM64_BOARD_CONFIG_SANTONI; the topaz SWEET path is unchanged for
+non-SANTONI configs.
+diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
+--- a/bsd/dev/sweet_keys.c
++++ b/bsd/dev/sweet_keys.c
+@@ -4,7 +4,7 @@
+  * PMIC access is READ ONLY: the sole MMIO write issues EXT_READL on an
+  * observer channel. No PMIC config, IRQ acknowledge or reset writes exist.
+  */
+-#if defined(ARM64_BOARD_CONFIG_SWEET)
++#if defined(ARM64_BOARD_CONFIG_SWEET) && !defined(ARM64_BOARD_CONFIG_SANTONI)
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <kern/clock.h>
+@@ -180,4 +180,110 @@
+ 		printf("SWEET KEYS: kernel_thread_start failed %d\n", kr);
+ 	}
+ }
+-#endif /* ARM64_BOARD_CONFIG_SWEET */
++#elif defined(ARM64_BOARD_CONFIG_SANTONI)
++/*
++ * Xiaomi Redmi 8 (olive, SDM439) polled hardware buttons:
++ *  - Power:       PM8953 (SID 0) PON RT_STS (0x0810) bit 0 (KPDPWR_N) via SPMI v2 observer
++ *  - Volume Down: PM8953 (SID 0) PON RT_STS (0x0810) bit 1 (RESIN_N)
++ *  - Volume Up:   TLMM GPIO 91 (0x0105b000), active low
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <kern/clock.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void sweet_hid_key(int key, int down);
++void sweet_keys_init(void);
++
++#define PINE_SPMI_CORE_PA  0x0200f000ULL
++#define PINE_SPMI_OBS_PA   0x02c00000ULL
++#define PINE_TLMM_PA       0x01000000ULL
++#define PINE_GPIO_VOLUP    91u
++#define PINE_PON_PPID      0x008u   /* SID 0, periph 0x08 (PON) */
++#define PINE_PON_RT_OFF    0x10u
++
++static vm_offset_t pk_core, pk_obs, pk_volup;
++static uint16_t pk_pon_apid = 0xffffu;
++static bool pk_started;
++static int pk_chan;
++
++static inline uint32_t pk_rd(vm_offset_t b, uint32_t o) { return *(volatile uint32_t *)(b + o); }
++static inline void pk_wr(vm_offset_t b, uint32_t o, uint32_t v) { *(volatile uint32_t *)(b + o) = v; }
++
++static bool
++pk_spmi_read1(uint8_t *out)
++{
++	if (!pk_obs || pk_pon_apid == 0xffffu) return false;
++	uint32_t cmd = (1u << 27) | ((uint32_t)PINE_PON_RT_OFF << 4); /* EXT_READL, 1 byte */
++	__asm__ volatile("dmb oshst" ::: "memory");
++	pk_wr(pk_obs, 0, cmd);
++	for (int i = 0; i < 1000; i++) {
++		uint32_t st = pk_rd(pk_obs, 0x08);
++		if (st & 1u) {
++			if (st & 0xfe00u) return false;
++			*out = (uint8_t)(pk_rd(pk_obs, 0x10) & 0xffu);
++			return true;
++		}
++	}
++	return false;
++}
++
++static void
++pk_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	int last_pwr = 0, last_vdn = 0, last_vup = 0;
++	for (;;) {
++		uint8_t pon = 0;
++		if (pk_spmi_read1(&pon)) {
++			int pwr = (pon & 0x01u) ? 1 : 0;
++			int vdn = (pon & 0x02u) ? 1 : 0;
++			if (pwr != last_pwr) { last_pwr = pwr; sweet_hid_key(0, pwr); }
++			if (vdn != last_vdn) { last_vdn = vdn; sweet_hid_key(2, vdn); }
++		}
++		if (pk_volup) {
++			int vup = (pk_rd(pk_volup, 4) & 1u) ? 0 : 1; /* active low */
++			if (vup != last_vup) { last_vup = vup; sweet_hid_key(1, vup); }
++		}
++		uint64_t dl;
++		clock_interval_to_deadline(20, 1000 * 1000, &dl);
++		assert_wait_deadline(&pk_chan, THREAD_UNINT, dl);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++void
++sweet_keys_init(void)
++{
++	if (pk_started) return;
++	uint32_t en = 1;
++	if (PE_parse_boot_argn("sweetkeys", &en, sizeof(en)) && en == 0) return;
++	pk_started = true;
++
++	pk_core = ml_io_map(PINE_SPMI_CORE_PA, 0x1000);
++	pk_volup = ml_io_map(PINE_TLMM_PA + (uint64_t)PINE_GPIO_VOLUP * 0x1000ULL, 0x1000);
++	if (pk_volup) {
++		uint32_t cfg = pk_rd(pk_volup, 0);
++		if ((cfg & 3u) == 0) pk_wr(pk_volup, 0, cfg | 3u); /* pull-up */
++	}
++	if (pk_core) {
++		for (uint32_t i = 0; i < 256u; i++) {
++			uint32_t m = pk_rd(pk_core, 0x800u + 4u * i);
++			if (m != 0 && ((m >> 8) & 0xfffu) == PINE_PON_PPID) {
++				pk_pon_apid = (uint16_t)i;
++				break;
++			}
++		}
++		if (pk_pon_apid != 0xffffu) {
++			pk_obs = ml_io_map(PINE_SPMI_OBS_PA + (uint64_t)pk_pon_apid * 0x8000ULL, 0x1000);
++		}
++	}
++	printf("OLIVE KEYS: volup=GPIO%u pon_apid=%u\n", PINE_GPIO_VOLUP, (unsigned)pk_pon_apid);
++	thread_t th;
++	if (kernel_thread_start(pk_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++#endif /* SWEET || SANTONI */
