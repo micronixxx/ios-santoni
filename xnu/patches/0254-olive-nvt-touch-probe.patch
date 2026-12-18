@@ -1,0 +1,328 @@
+Subject: [PATCH 0254] olive: Novatek NVT36525B SPI touch probe (stage 1)
+
+Olive's touchscreen is a Novatek NVT36525B on BLSP1 QUP3 SPI
+(CS0 pad GPIO10, MOSI GPIO8, MISO GPIO9, SCLK GPIO11, reset
+GPIO64, IRQ GPIO65), confirmed live on hardware. The santoni
+GENI-I2C touch driver cannot talk to it. Stage 1: bring up
+QUP3 SPI (9.6 MHz from XO/2, FIFO polling transfers per
+mainline spi-qup), pulse reset, poll reset-complete state and
+read FWINFO/PID registers (NT36525 map: event buf 0x11A00).
+Gated by olivetouch=1 (off by default); no event reporting yet.
+
+diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/olive_nvt_touch.c
+@@ -0,0 +1,289 @@
++/*
++ * olive (Redmi 8, SDM439) Novatek NVT36525B touch probe over BLSP1 QUP3 SPI.
++ * Stage 1 bring-up: QUP SPI init, reset pulse, FW-info/PID/reset-state
++ * register reads (no event reporting yet). Gated by boot-arg olivetouch=1.
++ * Protocol from downstream nt36xxx.c (Xiaomi SDM439): set_page via
++ * 0xFF + addr>>15, addr>>7; reads return data at RX byte 2; event buffer
++ * at 0x11A00 (NT36525 map). QUP SPI programming follows mainline spi-qup
++ * FIFO mode; pin/clock handling follows ios-pine's QUP3 I2C touch code.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void delay(int usec);
++void olive_nvt_init(void);
++
++#define NVT_GCC_VOTE_PA   0x01845000ULL /* +0x04 BLSP1_AHB enable (bit 10) */
++#define NVT_GCC_QUP3_PA   0x01804000ULL /* CMD+0x00 CFG+0x04 M+0x08 N+0x0c D+0x10 CBCR+0x20 */
++#define NVT_QUP3_PA       0x078b7000ULL
++#define NVT_TLMM_PA       0x01000000ULL
++#define NVT_PIN_MOSI      8u
++#define NVT_PIN_MISO      9u
++#define NVT_PIN_CS0       10u
++#define NVT_PIN_SCLK      11u
++#define NVT_PIN_RST       64u
++
++#define QUP_CONFIG        0x000u
++#define QUP_STATE         0x004u
++#define QUP_IO_MODE       0x008u
++#define QUP_SW_RESET      0x00cu
++#define QUP_OPERATIONAL   0x018u
++#define QUP_ERROR_FLAGS   0x01cu
++#define QUP_ERROR_FLAGS_EN 0x020u
++#define QUP_OP_MASK       0x028u
++#define QUP_MX_OUTPUT_CNT 0x100u
++#define QUP_OUT_FIFO      0x110u
++#define QUP_MX_WRITE_CNT  0x150u
++#define QUP_MX_INPUT_CNT  0x200u
++#define QUP_MX_READ_CNT   0x208u
++#define QUP_IN_FIFO       0x218u
++#define SPI_CONFIG        0x300u
++#define SPI_IO_CONTROL    0x304u
++#define SPI_ERROR_FLAGS   0x308u
++#define SPI_ERROR_FLAGS_EN 0x30cu
++
++#define QUP_STATE_RESET   0u
++#define QUP_STATE_RUN     1u
++#define QUP_STATE_PAUSE   3u
++#define QUP_STATE_VALID   (1u << 2)
++#define QUP_OP_IN_NOT_EMPTY (1u << 5)
++#define QUP_OP_OUT_FIFO_FULL (1u << 6)
++#define QUP_OP_IN_SVC     (1u << 9)
++#define QUP_OP_OUT_SVC    (1u << 8)
++#define QUP_CONFIG_SPI_MODE (1u << 8)
++#define SPI_CFG_INPUT_FIRST (1u << 9)
++#define SPI_IO_FORCE_CS   (1u << 11)
++#define SPI_IO_NO_TRI     (1u << 0)
++#define SPI_IO_CS_SELECT(x) (((x) & 3u) << 2)
++
++#define NVT_EVENT_BUF     0x11A00u
++#define NVT_MAP_RESET     0x60u
++#define NVT_MAP_FWINFO    0x78u
++#define NVT_MAP_PROJECTID 0x9Au
++#define NVT_RST_INIT      0xA0u
++#define NVT_RST_REK       0xA1u
++#define NVT_RST_MAX       0xAFu
++
++static vm_offset_t nvt_qup, nvt_rst;
++static bool nvt_started;
++
++static inline uint32_t nvt_rd(vm_offset_t b, uint32_t o)
++{
++	return *(volatile uint32_t *)(b + o);
++}
++static inline void nvt_wr(vm_offset_t b, uint32_t o, uint32_t v)
++{
++	*(volatile uint32_t *)(b + o) = v;
++}
++
++static int
++nvt_set_state(uint32_t state)
++{
++	for (int i = 0; i < 10000; i++) {
++		if (nvt_rd(nvt_qup, QUP_STATE) & QUP_STATE_VALID)
++			break;
++		delay(1);
++	}
++	nvt_wr(nvt_qup, QUP_STATE, state);
++	for (int i = 0; i < 10000; i++) {
++		uint32_t v = nvt_rd(nvt_qup, QUP_STATE);
++		if ((v & QUP_STATE_VALID) && (v & 3u) == state)
++			return 0;
++		delay(1);
++	}
++	return -1;
++}
++
++static void
++nvt_gpio_mux(unsigned pin)
++{
++	vm_offset_t g = ml_io_map(NVT_TLMM_PA + (uint64_t)pin * 0x1000ULL, 0x1000);
++	if (g)
++		nvt_wr(g, 0, (3u << 2)); /* blsp_spi3 func=3 (pine I2C pattern) */
++}
++
++/* Full-duplex FIFO transfer on CS0, polled (mainline spi_qup_io_config). */
++static int
++nvt_spi_xfer(const uint8_t *tx, uint8_t *rx, unsigned len)
++{
++	if (nvt_set_state(QUP_STATE_RESET) != 0)
++		return -1;
++	nvt_wr(nvt_qup, QUP_MX_READ_CNT, len);
++	nvt_wr(nvt_qup, QUP_MX_WRITE_CNT, len);
++	nvt_wr(nvt_qup, QUP_MX_INPUT_CNT, 0);
++	nvt_wr(nvt_qup, QUP_MX_OUTPUT_CNT, 0);
++	uint32_t iomode = nvt_rd(nvt_qup, QUP_IO_MODE);
++	iomode &= ~((3u << 14) | (3u << 12) | (3u << 10)); /* FIFO in/out, no pack */
++	nvt_wr(nvt_qup, QUP_IO_MODE, iomode);
++	uint32_t ctl = nvt_rd(nvt_qup, SPI_IO_CONTROL);
++	ctl &= ~((1u << 8) | (3u << 2) | (1u << 11) | (1u << 10)); /* MX_CS off, CS0, CPOL=0 */
++	ctl |= SPI_IO_NO_TRI;
++	nvt_wr(nvt_qup, SPI_IO_CONTROL, ctl);
++	uint32_t cfg = nvt_rd(nvt_qup, SPI_CONFIG);
++	cfg &= ~((1u << 10) | (1u << 8)); /* HS_MODE off (<26MHz), no loopback */
++	cfg |= SPI_CFG_INPUT_FIRST;      /* CPHA=0 */
++	nvt_wr(nvt_qup, SPI_CONFIG, cfg);
++	cfg = nvt_rd(nvt_qup, QUP_CONFIG);
++	cfg &= ~((1u << 7) | (1u << 6) | 0x1fu);
++	cfg |= 7u | QUP_CONFIG_SPI_MODE; /* 8 bits/word */
++	nvt_wr(nvt_qup, QUP_CONFIG, cfg);
++	nvt_wr(nvt_qup, QUP_OP_MASK, 0);
++
++	if (nvt_set_state(QUP_STATE_RUN) != 0)
++		return -2;
++	if (nvt_set_state(QUP_STATE_PAUSE) != 0)
++		return -3;
++	ctl = nvt_rd(nvt_qup, SPI_IO_CONTROL);
++	nvt_wr(nvt_qup, SPI_IO_CONTROL, ctl | SPI_IO_FORCE_CS); /* assert CS0 */
++	if (nvt_set_state(QUP_STATE_RUN) != 0)
++		return -4;
++
++	unsigned sent = 0, got = 0;
++	for (int i = 0; i < 200000 && got < len; i++) {
++		uint32_t op = nvt_rd(nvt_qup, QUP_OPERATIONAL);
++		if (op & QUP_OP_OUT_SVC)
++			nvt_wr(nvt_qup, QUP_OPERATIONAL, op & QUP_OP_OUT_SVC);
++		if (sent < len && !(nvt_rd(nvt_qup, QUP_OPERATIONAL) & QUP_OP_OUT_FIFO_FULL)) {
++			uint32_t word = 0;
++			for (unsigned b = 0; b < 4 && sent + b < len; b++)
++				word |= (uint32_t)tx[sent + b] << (8 * (3 - b));
++			nvt_wr(nvt_qup, QUP_OUT_FIFO, word);
++			sent += 4;
++		}
++		while (got < len && (nvt_rd(nvt_qup, QUP_OPERATIONAL) & QUP_OP_IN_NOT_EMPTY)) {
++			uint32_t w = nvt_rd(nvt_qup, QUP_IN_FIFO);
++			for (unsigned b = 0; b < 4 && got < len; b++)
++				rx[got++] = (uint8_t)(w >> (8 * (3 - b)));
++		}
++		if ((nvt_rd(nvt_qup, QUP_ERROR_FLAGS) & 0x7cu) ||
++		    (nvt_rd(nvt_qup, SPI_ERROR_FLAGS) & 0x3u)) {
++			nvt_wr(nvt_qup, SPI_IO_CONTROL, ctl);
++			nvt_set_state(QUP_STATE_RESET);
++			return -5;
++		}
++		delay(1);
++	}
++	nvt_wr(nvt_qup, SPI_IO_CONTROL, ctl); /* deassert CS */
++	nvt_set_state(QUP_STATE_RESET);
++	return (got == len) ? 0 : -6;
++}
++
++static int
++nvt_write_cmd(const uint8_t *cmd, unsigned len)
++{
++	uint8_t tx[8], rx[8];
++	for (unsigned i = 0; i < len; i++)
++		tx[i] = cmd[i];
++	tx[0] |= 0x80u; /* SPI_WRITE_MASK */
++	return nvt_spi_xfer(tx, rx, len);
++}
++
++static int
++nvt_set_page(uint32_t addr)
++{
++	uint8_t cmd[3] = { 0xFFu, (uint8_t)((addr >> 15) & 0xFFu),
++	    (uint8_t)((addr >> 7) & 0xFFu) };
++	return nvt_write_cmd(cmd, 3);
++}
++
++/* CTP_SPI_READ semantics: send offset byte + zeros, data starts at RX[2]. */
++static int
++nvt_read_regs(uint32_t page_addr, uint8_t offset, uint8_t *out, unsigned n)
++{
++	if (nvt_set_page(page_addr) != 0)
++		return -1;
++	uint8_t tx[64], rx[64];
++	unsigned total = n + 2;
++	if (total > sizeof(tx))
++		return -2;
++	for (unsigned i = 0; i < total; i++)
++		tx[i] = 0;
++	tx[0] = offset & 0x7Fu; /* SPI_READ_MASK */
++	if (nvt_spi_xfer(tx, rx, total) != 0)
++		return -3;
++	for (unsigned i = 0; i < n; i++)
++		out[i] = rx[2 + i];
++	return 0;
++}
++
++void
++olive_nvt_init(void)
++{
++	if (nvt_started)
++		return;
++	int en = 0;
++	if (!PE_parse_boot_argn("olivetouch", &en, sizeof(en)) || en == 0)
++		return;
++	nvt_started = true;
++
++	vm_offset_t vote = ml_io_map(NVT_GCC_VOTE_PA, 0x1000);
++	vm_offset_t qup_clk = ml_io_map(NVT_GCC_QUP3_PA, 0x1000);
++	nvt_rst = ml_io_map(NVT_TLMM_PA + (uint64_t)NVT_PIN_RST * 0x1000ULL, 0x1000);
++	nvt_qup = ml_io_map(NVT_QUP3_PA, 0x1000);
++	if (!vote || !qup_clk || !nvt_qup || !nvt_rst) {
++		printf("OLIVE NVT: ml_io_map failed\n");
++		return;
++	}
++	/* BLSP1 AHB vote + QUP3 core clock 9.6 MHz (19.2 XO / 2 via M/N/D) */
++	nvt_wr(vote, 0x04, nvt_rd(vote, 0x04) | (1u << 10));
++	nvt_wr(qup_clk, 0x08, 1u);            /* M = 1 */
++	nvt_wr(qup_clk, 0x0c, 0xfeu);         /* N = 2 (reg = ~(N-1)) */
++	nvt_wr(qup_clk, 0x10, 0xfdu);         /* D = 2 (reg = ~D) */
++	nvt_wr(qup_clk, 0x04, (2u << 12));    /* CFG: M/N/D mode, XO src, div bypass */
++	nvt_wr(qup_clk, 0x00, nvt_rd(qup_clk, 0x00) | 1u); /* CMD update */
++	for (int i = 0; i < 1000 && (nvt_rd(qup_clk, 0x00) & 1u); i++)
++		delay(1);
++	nvt_wr(qup_clk, 0x20, nvt_rd(qup_clk, 0x20) | 1u); /* CBCR enable */
++	delay(100);
++
++	nvt_gpio_mux(NVT_PIN_MOSI);
++	nvt_gpio_mux(NVT_PIN_MISO);
++	nvt_gpio_mux(NVT_PIN_CS0);
++	nvt_gpio_mux(NVT_PIN_SCLK);
++
++	/* QUP3 SPI housekeeping (mainline spi_qup_init order) */
++	nvt_wr(nvt_qup, QUP_SW_RESET, 1);
++	delay(5);
++	if (nvt_set_state(QUP_STATE_RESET) != 0) {
++		printf("OLIVE NVT: QUP reset state failed\n");
++		return;
++	}
++	nvt_wr(nvt_qup, QUP_OPERATIONAL, 0);
++	nvt_wr(nvt_qup, QUP_OP_MASK, 0);
++	nvt_wr(nvt_qup, SPI_ERROR_FLAGS_EN, 0x3u);
++	nvt_wr(nvt_qup, SPI_CONFIG, 0);
++	nvt_wr(nvt_qup, SPI_IO_CONTROL, SPI_IO_NO_TRI);
++
++	/* hw reset pulse: low 10 ms, high 150 ms (pine timing) */
++	nvt_wr(nvt_rst, 0, (1u << 9)); /* output enable */
++	nvt_wr(nvt_rst, 4, 0);
++	delay(10000);
++	nvt_wr(nvt_rst, 4, (1u << 1));
++	delay(150000);
++
++	/* poll reset-complete state */
++	uint8_t state = 0;
++	for (int i = 0; i < 50; i++) {
++		uint8_t b[5] = { 0 };
++		if (nvt_read_regs(NVT_EVENT_BUF | NVT_MAP_RESET, NVT_MAP_RESET, b, 5) == 0)
++			state = b[0];
++		if (state >= NVT_RST_REK && state <= NVT_RST_MAX)
++			break;
++		delay(10000);
++	}
++
++	uint8_t fw[16] = { 0 };
++	int rc_fw = nvt_read_regs(NVT_EVENT_BUF | NVT_MAP_FWINFO, NVT_MAP_FWINFO, fw, 16);
++	uint8_t pidb[2] = { 0 };
++	int rc_pid = nvt_read_regs(NVT_EVENT_BUF | NVT_MAP_PROJECTID, NVT_MAP_PROJECTID, pidb, 2);
++	unsigned pid = ((unsigned)pidb[1] << 8) | pidb[0];
++	unsigned absx = ((unsigned)fw[4] << 8) | fw[5];
++	unsigned absy = ((unsigned)fw[6] << 8) | fw[7];
++	printf("OLIVE NVT: probe rst=0x%02x fw_rc=%d fw=0x%02x inv=0x%02x sum_ok=%d "
++	    "xnum=%u ynum=%u abs=%ux%u pid_rc=%d pid=0x%04x\n",
++	    state, rc_fw, fw[0], fw[1], (fw[0] + fw[1] == 0xFF) ? 1 : 0,
++	    fw[2], fw[3], absx, absy, rc_pid, pid);
++}
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -108,5 +108,6 @@
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
++bsd/dev/olive_nvt_touch.c		standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -29,3 +29,4 @@
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
+ void sweet_touch_init(void);
++void olive_nvt_init(void);
+ 
+@@ -681,3 +682,4 @@ sweet_touch_init(void)
+ 	st.started = true;
++	olive_nvt_init();
+ 	(void)PE_parse_boot_argn("sweettouch", &enabled, sizeof(enabled));
+ 	st.irq_hint = 1; /* topaz: read on IRQ GPIO80 low, while touching, else every 100 ms */
