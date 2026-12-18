@@ -2,7 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #define CMD_DEPTH 8u
-#define CMD_NODES 512u
+#define CMD_NODES 4096u
 struct command_copy {
     struct sgfx_bo *source,*mirror;
     uint32_t *words;
@@ -257,14 +257,32 @@ uint32_t sgfx_submit_commands(struct sgfx_client *c,const struct sgpu_graphics_w
     }
     result->command_buffers=w->copy_count;result->roots=count;
     for(unsigned i=0;i<w->copy_count;i++) {
-        w->copy[i].mirror=sgfx_new(c,w->copy[i].mirror_bytes,SGFX_READ);
-        if(!w->copy[i].mirror) {command_fail(w,SGFX_CMD_IO);goto done;}
-        ids[nh+i]=w->copy[i].mirror->handle;
+        struct sgfx_bo *m=c->mirror_pool[i];
+        if(m && m->bytes<w->copy[i].mirror_bytes) {
+            if(!sgfx_free(c,m->handle)) {command_fail(w,SGFX_CMD_IO);goto done;}
+            c->mirror_pool[i]=m=NULL;
+        }
+        if(!m) {
+            uint32_t alloc_sz=(w->copy[i].mirror_bytes+4095u)&~4095u;
+            if(alloc_sz>(uint32_t)c->info[7])alloc_sz=(uint32_t)c->info[7];
+            m=sgfx_new(c,alloc_sz,SGFX_READ);
+            if(!m) {command_fail(w,c->failed?SGFX_CMD_IO:SGFX_CMD_MEMORY);goto done;}
+            c->mirror_pool[i]=m;
+        }
+        w->copy[i].mirror=m;
+        ids[nh+i]=m->handle;
     }
     for(unsigned i=0;i<w->relocs;i++)*w->reloc[i].low=(w->copy[w->reloc[i].copy].mirror->gpu_va+w->reloc[i].offset)|w->reloc[i].flags;
-    for(unsigned i=0;i<w->copy_count;i++)memcpy(w->copy[i].mirror->cpu,w->copy[i].words,w->copy[i].mirror_bytes);
+    for(unsigned i=0;i<w->copy_count;i++) {
+        memcpy(w->copy[i].mirror->cpu,w->copy[i].words,w->copy[i].mirror_bytes);
+        w->copy[i].mirror->cpu_dirty=true;
+    }
     for(unsigned i=0;i<nr;i++)output[i]=(struct sgpu_graphics_wire_ib){w->copy[root_copy[i]].mirror->handle,input[i].offset,input[i].bytes};
     for(unsigned i=nr;i<count;i++)output[i].handle=w->copy[output[i].handle].mirror->handle;
+    for(unsigned i=0;i<nh;i++) {
+        struct sgfx_bo *b=command_bo(w,ids[i]);
+        if(b && b->bytes>(256u*1024u) && !b->cpu_dirty)ids[i]|=SGPU_GRAPHICS_HANDLE_SKIP_CLEAN;
+    }
     result->sequence=seq=sgfx_submit(c,output,count,ids,nh+w->copy_count);
     if(!seq) {command_fail(w,SGFX_CMD_IO);goto done;}
     result->submitted=true;
@@ -272,9 +290,7 @@ uint32_t sgfx_submit_commands(struct sgfx_client *c,const struct sgpu_graphics_w
     result->completed=true;
 done:
     for(unsigned i=0;i<w->copy_count;i++) {
-        if(w->copy[i].mirror && !c->failed && !c->closed && c->submitted==c->completed)
-            if(!sgfx_free(c,w->copy[i].mirror->handle))command_fail(w,SGFX_CMD_IO);
-        free(w->copy[i].words); /* CPU heap was never GPU mapped */
+        free(w->copy[i].words); /* mirror BOs stay pooled in c->mirror_pool[] */
     }
     free(w);return result->error?0:seq;
 }

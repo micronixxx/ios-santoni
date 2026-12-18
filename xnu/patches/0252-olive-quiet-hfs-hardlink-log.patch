@@ -1,0 +1,30 @@
+Subject: [PATCH 0252] olive: rate-limit sweet_hfs hardlink-bit note
+
+Linux-built HFS+ images (guestfish/guestmount copy-in) lack
+kHFSHasLinkChainBit on hardlinked records. sweet_hfs sets the bit
+in-core on lookup but never persists it for read-only files, so the
+note prints on every open of such a file (dyld cache segments are
+opened by every process) and floods the fbcon/ramoops ring, evicting
+useful boot logs. Rate-limit the note to the first few per boot.
+diff --git a/bsd/sweet_hfs/core/hfs_catalog.c b/bsd/sweet_hfs/core/hfs_catalog.c
+--- a/bsd/sweet_hfs/core/hfs_catalog.c
++++ b/bsd/sweet_hfs/core/hfs_catalog.c
+@@ -881,9 +881,15 @@
+ 		if (ilink) {
+ 			/* This is a hard link and the link count bit was not set */
+ 			if (!(attrp->ca_recflags & kHFSHasLinkChainMask)) {
+-				if (sweet_hfs_link_note()) {
+-					printf ("hfs: set hardlink bit on vol=%s cnid=%u inoid=%u\n", hfsmp->vcbVN, cnid, ilink);
+-				}
++				{
++					/* olive: Linux-built images lack the chain bit on many
++					 * records; this fires on every open of such a file and
++					 * floods the console/ramoops. Rate-limit the note. */
++					static unsigned int hardlink_bit_notes;
++					if (sweet_hfs_link_note() && hardlink_bit_notes++ < 8) {
++						printf ("hfs: set hardlink bit on vol=%s cnid=%u inoid=%u\n", hfsmp->vcbVN, cnid, ilink);
++					}
++				}
+ 				attrp->ca_recflags |= kHFSHasLinkChainMask;
+ 			}
+ 		} else {

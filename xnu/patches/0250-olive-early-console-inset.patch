@@ -1,0 +1,76 @@
+Subject: [PATCH 0250] olive: inset XNU early console for rounded panel corners
+
+The santoni early framebuffer console (0098) draws log lines flush to the
+top-left corner (x = col*8, y = row*16) and assumes a 1280-line panel.
+On olive (Redmi 8, 720x1520, rounded display corners) the first log lines
+were clipped by the corner radius and the bottom pad was drawn into the
+corner arc.
+
+Apply olive insets to the SANTONI early console: 40px sides, 72px top,
+48px bottom (same insets as the olive shim console), and raise EARLY_H
+to the olive panel height 1520. Rows/cols shrink accordingly; the stage
+marker bar also moves above the bottom pad.
+
+Requires a kernel rebuild (this patch only takes effect in a kernel built
+from a tree with 0250 staged via scripts/apply_olive_patches.sh).
+
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -11,13 +11,18 @@
+ #if defined(SANTONI)
+ static volatile uint8_t *early_fb = (volatile uint8_t *)(uintptr_t)0x90001000;
+ #define EARLY_FB early_fb
+ #define EARLY_W 720u
+-#define EARLY_H 1280u
++#define EARLY_H 1520u /* olive (Redmi 8) panel height; santoni is 1280 */
+ #define EARLY_STRIDE 2160u
+ #define EARLY_SCALE 1u
+ #define EARLY_CELL_W (8u * EARLY_SCALE)
+ #define EARLY_CELL_H (16u * EARLY_SCALE)
+-#define EARLY_ROWS (EARLY_H / EARLY_CELL_H)
+-#define EARLY_COLS (EARLY_W / EARLY_CELL_W)
++/* olive panel has rounded corners: keep early-console text out of the corner
++ * arcs (top inset largest — first log lines were clipped by the radius). */
++#define EARLY_INSET_X 40u
++#define EARLY_INSET_Y 72u
++#define EARLY_BOTTOM_PAD 48u
++#define EARLY_ROWS ((EARLY_H - EARLY_INSET_Y - EARLY_BOTTOM_PAD) / EARLY_CELL_H)
++#define EARLY_COLS ((EARLY_W - 2 * EARLY_INSET_X) / EARLY_CELL_W)
+ 
+ static inline void early_pixel24(unsigned int x, unsigned int y, uint32_t c) {
+@@ -51,8 +56,8 @@ sweet_early_clear_row(void)
+ {
+ #if defined(SANTONI)
+ 	for (unsigned int y = 0; y < EARLY_CELL_H; y++) {
+-		for (unsigned int x = 0; x < EARLY_W; x++) {
+-			early_pixel24(x, early_row * EARLY_CELL_H + y, 0x00000000u);
++		for (unsigned int x = EARLY_INSET_X; x < EARLY_W - EARLY_INSET_X; x++) {
++			early_pixel24(x, EARLY_INSET_Y + early_row * EARLY_CELL_H + y, 0x00000000u);
+ 		}
+ 	}
+ #else
+@@ -100,12 +105,12 @@ sweet_early_putc(char c)
+ 	const unsigned char *glyph = iso_font + (unsigned char)c * 16;
+ 	for (unsigned int gy = 0; gy < 16; gy++) {
+ 		for (unsigned int sy = 0; sy < EARLY_SCALE; sy++) {
+ #if defined(SANTONI)
+-			unsigned int py = early_row * EARLY_CELL_H + gy * EARLY_SCALE + sy;
++			unsigned int py = EARLY_INSET_Y + early_row * EARLY_CELL_H + gy * EARLY_SCALE + sy;
+ 			for (unsigned int gx = 0; gx < 8; gx++) {
+ 				uint32_t pixel = (glyph[gy] & (1u << gx)) ? 0x00ffffffu : 0x00000000u;
+ 				for (unsigned int sx = 0; sx < EARLY_SCALE; sx++) {
+-					early_pixel24(early_col * EARLY_CELL_W + gx * EARLY_SCALE + sx, py, pixel);
++					early_pixel24(EARLY_INSET_X + early_col * EARLY_CELL_W + gx * EARLY_SCALE + sx, py, pixel);
+ 				}
+ 			}
+ #else
+@@ -140,7 +145,7 @@ sweet_early_mark(unsigned int stage, const char *label)
+ 	uint32_t color = 0xff00ff00u | ((stage & 7u) * 32u << 16);
+ #if defined(SANTONI)
+-	for (unsigned int y = (EARLY_H > 32 ? EARLY_H - 32 : 0); y < EARLY_H; y++) {
++	for (unsigned int y = (EARLY_H > (EARLY_BOTTOM_PAD + 16u)) ? (EARLY_H - EARLY_BOTTOM_PAD - 16u) : 0; y < (EARLY_H - EARLY_BOTTOM_PAD); y++) {
+ 		for (unsigned int x = stage * 48; x < (stage + 1) * 48; x++) {
+ 			early_pixel24(x, y, color);
+ 		}
+ 	}

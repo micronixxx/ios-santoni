@@ -1,0 +1,81 @@
+Subject: [PATCH 0251] olive: mirror early console to ramoops (0x9ff00000)
+
+Port ios-pine's ramoops console mirror to the santoni kernel: every
+character through sweet_early_putc (the kprintf path on SANTONI since
+0140) is also appended to the persistent RAM ring at 0x9ff00000
+({sig,start,size,data}, 512 KiB), readable after warm reset via
+Android/recovery /sys/fs/pstore/console-ramoops-0. The ring is
+appended to across boots (sig preserved), like pine. The pointer
+starts identity-mapped (bootstrap TTBR0) and is remapped in
+sweet_early_relocate() when the bootstrap tables come down.
+Olive's ADT keeps the ramoops reserve clear of kernel RAM
+(phys_base 0xa0000000), so the ring survives kernel execution.
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -169,6 +169,43 @@ sweet_early_clear_row(void)
+ 	}
+ }
+ 
++/* olive: ramoops mirror of the early console (port from ios-pine pe_serial).
++ * Format: { u32 sig, u32 start, u32 size, u8 data[] }, 512 KiB ring at
++ * the DTB reserved-memory ramoops region, appended across boots. */
++struct sweet_prb {
++	uint32_t sig, start, size;
++	uint8_t data[];
++};
++extern unsigned long ml_io_map(unsigned long phys_addr, unsigned long size);
++static volatile struct sweet_prb *sweet_prb =
++    (volatile struct sweet_prb *)(uintptr_t)0x9ff00000ULL;
++
++static void
++sweet_prb_putc(char c)
++{
++	volatile struct sweet_prb *prb = sweet_prb;
++	if (prb->sig != 0x43474244u) {
++		prb->sig = 0x43474244u;
++		prb->start = 0;
++		prb->size = 0;
++	}
++	uint32_t st = prb->start;
++	if (st >= 0x80000u - 12u) {
++		st = 0;
++	}
++	prb->data[st] = (uint8_t)c;
++	if (++st >= 0x80000u - 12u) {
++		st = 0;
++	}
++	prb->start = st;
++	if (prb->size < 0x80000u - 12u) {
++		prb->size++;
++	}
++	if (c == '\n') {
++		__asm__ volatile("dsb sy" ::: "memory");
++	}
++}
++
+ void
+ sweet_early_putc(char c)
+ {
+@@ -182,7 +219,8 @@ sweet_early_putc(char c)
+ 	if (!early_started) {
+ 		early_started = 1;
+ 		sweet_early_clear_row();
+ 	}
++	sweet_prb_putc(c);
+ 	if (c == '\r') {
+ 		early_col = 0;
+ 		return;
+@@ -310,6 +348,12 @@ sweet_early_relocate(uint64_t base)
+ 	sweet_early_mark(8, "leaving bootstrap TTBR0");
+ #if defined(SANTONI)
+ 	early_fb = (volatile uint8_t *)(uintptr_t)(base + 0x1000);
++	{
++		unsigned long va = ml_io_map(0x9ff00000ULL, 0x80000ULL);
++		if (va != 0) {
++			sweet_prb = (volatile struct sweet_prb *)(uintptr_t)va;
++		}
++	}
+ #else
+ 	early_fb = (volatile uint32_t *)(uintptr_t)base;
+ #endif
