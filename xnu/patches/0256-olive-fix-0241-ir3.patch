@@ -1,0 +1,82 @@
+Subject: [PATCH 0256] olive: apply missing 0241 ir3 pieces (SWZ, borrowed, static e)
+
+0241 was skipped by dxb (its BARY hunk context drifted; upstream
+already carries an equivalent BARY rework). The remaining 0241 ir3
+changes are NOT upstream and are re-applied here against the actual
+file: string.h include, WRITE_SAM borrowed exemption, ss-loop
+borrowed clear, static execution+memset, END pending-check removal,
+and the IR3_SWZ (cat1 swap) case. The BARY and SAM-lane hunks of 0241
+are already upstream in equivalent form and are omitted.
+diff --git a/bsd/dev/santoni_gpu_ir3.c b/bsd/dev/santoni_gpu_ir3.c
+--- a/bsd/dev/santoni_gpu_ir3.c
++++ b/bsd/dev/santoni_gpu_ir3.c
+@@ -1,5 +1,6 @@
+ #include "santoni_gpu_ir3.h"
+ #include <stddef.h>
++#include <string.h>
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ #define SGPU_IR3_FN __attribute__((noinline))
+ #include "santoni_gpu_ir3_rules.h"
+@@ -58,7 +59,7 @@
+         if((e->pending[bank][s/64]&bit) || (e->sfu_pending[bank][s/64]&bit))
+             return sgpu_ir3_reg_fail(e,5u,(bank<<16)|s,access);
+         if(access==WRITE_ALU || access==WRITE_SAM || access==WRITE_SFU) {
+-            if(e->borrowed[bank][s/64]&bit)return sgpu_ir3_reg_fail(e,6u,(bank<<16)|s,access);
++            if(access!=WRITE_SAM && (e->borrowed[bank][s/64]&bit))return sgpu_ir3_reg_fail(e,6u,(bank<<16)|s,access);
+             defined[s/64]|=bit;written[s/64]|=bit;
+             if(access==WRITE_SAM) {
+                 e->pending[bank][s/64]|=bit;e->alu_ready[bank][s]=e->sam_ready[bank][s]=0;
+@@ -129,7 +130,7 @@
+         e->r.synchronizations++;
+     }
+     if(ss) {
+-        for(unsigned b=0;b<2;b++)for(unsigned i=0;i<4;i++)e->sfu_pending[b][i]=0;
++        for(unsigned b=0;b<2;b++)for(unsigned i=0;i<4;i++)e->sfu_pending[b][i]=e->borrowed[b][i]=0;
+     }
+ }
+ bool SGPU_IR3_FN sgpu_ir3_subset_diag(const uint32_t *words,uint32_t available,const struct sgpu_ir3_limits *limits,struct sgpu_ir3_result *result,struct sgpu_ir3_diag *diag)
+@@ -139,7 +140,9 @@
+         limits->constant_scalars>2048 || limits->samplers>16 || limits->textures>16 ||
+         limits->varying_scalars>128 || (limits->inputs[3]>>52))
+         return sgpu_ir3_diag_fail(diag,1u,0u,0u,available,limits?limits->constant_scalars:0u);
+-    struct execution e={0};struct sgpu_ir3_result *r=&e.r;
++    static struct execution e;
++    memset(&e,0,sizeof(e));
++    struct sgpu_ir3_result *r=&e.r;
+     for(unsigned i=0;i<4;i++)r->defined[i]=limits->inputs[i];
+     uint32_t count=available/8u;if(count>IR3_MAX_INSTRUCTIONS)count=IR3_MAX_INSTRUCTIONS;
+     for(uint32_t i=0;i<count;i++) {
+@@ -157,7 +160,7 @@
+         case IR3_END: {
+             if(IR3_CAT0_IMMED(value) || IR3_CAT0_REPEAT(value))
+                 return sgpu_ir3_diag_fail(diag,4u,i,value,(uint32_t)IR3_CAT0_IMMED(value),IR3_CAT0_REPEAT(value));
+-            if(sgpu_ir3_pending(&e) || (r->bary_instructions && !r->input_released))
++            if(r->bary_instructions && !r->input_released)
+                 return sgpu_ir3_diag_fail(diag,5u,i,value,sgpu_ir3_pending(&e),r->bary_instructions);
+             uint32_t extent=((i+1u)*8u+127u)&~127u;if(extent>available)
+                 return sgpu_ir3_diag_fail(diag,6u,i,value,extent,available);
+@@ -223,6 +226,24 @@
+                     return sgpu_ir3_diag_fail(diag,16u,i,value,(e.reg_err<<24)|e.reg_d0,e.reg_d1);
+                 r->steps++;
+             }
++            break;
++        }
++        case IR3_SWZ: {
++            uint32_t sb=sgpu_ir3_type_is_half(IR3_CAT1_SRC_TYPE(value))?1u:0u;
++            uint32_t db=sgpu_ir3_type_is_half(IR3_CAT1_DST_TYPE(value))?1u:0u;
++            uint32_t s0=(uint32_t)(value&0xffu),s1=(uint32_t)((value>>8u)&0xffu);
++            uint32_t d0=IR3_CAT1_DST(value),d1=(uint32_t)((value>>16u)&0xffu);
++            if(IR3_CAT1_DST_REL(value))
++                return sgpu_ir3_diag_fail(diag,15u,i,value,0u,0u);
++            /* 2-beat cat1 swap: read both inputs before writing d0 (beat 0) and d1 (beat 1). */
++            if(!sgpu_ir3_reg(&e,sb,s0,1u,READ_ALU_LATE,false) ||
++                !sgpu_ir3_reg(&e,sb,s1,1u,READ_ALU_LATE,false) ||
++                !sgpu_ir3_reg(&e,db,d0,1u,WRITE_ALU,false))
++                return sgpu_ir3_diag_fail(diag,16u,i,value,(e.reg_err<<24)|e.reg_d0,e.reg_d1);
++            r->steps++;
++            if(!sgpu_ir3_reg(&e,db,d1,1u,WRITE_ALU,false))
++                return sgpu_ir3_diag_fail(diag,16u,i,value,(e.reg_err<<24)|e.reg_d0,e.reg_d1);
++            r->steps++;
+             break;
+         }
+         case IR3_CAT2_1SRC:

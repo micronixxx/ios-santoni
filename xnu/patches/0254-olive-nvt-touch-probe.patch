@@ -311,8 +311,8 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/dev/sweet_keys.c			standard
  bsd/dev/sweet_touch.c			standard
 +bsd/dev/olive_nvt_touch.c		standard
- bsd/dev/sweet_rpmh.c			standard
- bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_i2c1.c			standard
+ bsd/dev/sweet_cpufreq.c			standard
 diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
