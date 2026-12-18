@@ -1,0 +1,37 @@
+Subject: [PATCH 0253] olive: replace remaining 720x1280 (santoni) geometry hardcodes
+
+Audit of the santoni kernel for 1280-line panel assumptions (olive is
+720x1520). Found three more spots beyond 0098's EARLY_H (fixed by 0250):
+- SweetHID SANTONI display logical size fLogicalH=1280 (touch scaling)
+- GPU offscreen render height SGPU_RENDER_HEIGHT=1280 (0221)
+- GPU UI present geometry gate fHeight!=1280 (0223; silently disables
+  GPU presentation on any non-1280 panel, CPU path unaffected)
+Width 720 and stride 3072 are identical on olive, left untouched.
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -455,6 +455,6 @@
+ #if defined(ARM64_BOARD_CONFIG_SANTONI) || defined(SANTONI)
+ 	fLogicalW = 720;
+-	fLogicalH = 1280;
++	fLogicalH = 1520;
+ 	fOffX = 0;
+ 	fOffY = 0;
+ #else
+diff --git a/bsd/dev/santoni_gpu_core.h b/bsd/dev/santoni_gpu_core.h
+--- a/bsd/dev/santoni_gpu_core.h
++++ b/bsd/dev/santoni_gpu_core.h
+@@ -205,4 +205,4 @@
+ #define SGPU_RENDER_VA (SGPU_VA_BASE + 0x200000u)
+ #define SGPU_RENDER_WIDTH 720u
+-#define SGPU_RENDER_HEIGHT 1280u
++#define SGPU_RENDER_HEIGHT 1520u /* olive panel height (santoni: 1280) */
+ #define SGPU_RENDER_STRIDE 3072u
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -596,3 +596,3 @@ gpuPresent(const uint8_t *rec)
+     if (santoni_ui_failed || count!=1 || fBpp!=3 || fOffX || fOffY ||
+-        fFlip[0] || fWidth!=720 || fHeight!=1280 || fPanelStride<fWidth*3 || !fPanelVA)
++        fFlip[0] || fWidth!=720 || fHeight!=1520 || fPanelStride<fWidth*3 || !fPanelVA)
+         return false;
