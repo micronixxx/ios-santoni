@@ -13,7 +13,7 @@ Olive's ADT keeps the ramoops reserve clear of kernel RAM
 diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
 --- a/osfmk/arm64/sweet_early.c
 +++ b/osfmk/arm64/sweet_early.c
-@@ -169,6 +169,43 @@ sweet_early_clear_row(void)
+@@ -169,6 +169,48 @@ sweet_early_clear_row(void)
  #endif
  }
  
@@ -25,13 +25,18 @@ diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
 +	uint8_t data[];
 +};
 +extern unsigned long ml_io_map(unsigned long phys_addr, unsigned long size);
-+static volatile struct sweet_prb *sweet_prb =
-+    (volatile struct sweet_prb *)(uintptr_t)0x9ff00000ULL;
++/* NULL until sweet_early_relocate() maps the ring: the bootstrap TTBR0
++ * identity map does not cover 0x9ff00000, so touching it from the first
++ * kprintf would fault before anything is drawn. */
++static volatile struct sweet_prb *sweet_prb;
 +
 +static void
 +sweet_prb_putc(char c)
 +{
 +	volatile struct sweet_prb *prb = sweet_prb;
++	if (prb == NULL) {
++		return;
++	}
 +	if (prb->sig != 0x43474244u) {
 +		prb->sig = 0x43474244u;
 +		prb->start = 0;
