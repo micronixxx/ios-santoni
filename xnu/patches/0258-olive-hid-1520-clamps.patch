@@ -1,0 +1,27 @@
+Subject: [PATCH 0258] olive: SweetHID SANTONI touch clamps to 1520 panel
+
+The SANTONI branch of SweetHIDTouch::touch clamps panel Y to 1279
+(santoni 720x1280 panel). Olive is 720x1520: bottom 240px would be a
+touch dead zone. Raise both clamps (coordinate clamp and edge-touch
+detection) to 1519. X clamp 719 is already correct for olive.
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -493,7 +493,7 @@
+ 	}
+ #if defined(ARM64_BOARD_CONFIG_SANTONI) || defined(SANTONI)
+ 	x = x < 0 ? 0 : (x > 719 ? 719 : x);
+-	y = y < 0 ? 0 : (y > 1279 ? 1279 : y);
++	y = y < 0 ? 0 : (y > 1519 ? 1519 : y);
+ #else
+ 	x = x < 0 ? 0 : (x > 1079 ? 1079 : x);
+ 	y = y < 0 ? 0 : (y > 2399 ? 2399 : y);
+@@ -512,7 +512,7 @@
+ 	if (!was && down) {
+ #if defined(ARM64_BOARD_CONFIG_SANTONI) || defined(SANTONI)
+ 		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > 719 - SWEET_TOUCH_EDGE_PX ||
+-		    y < SWEET_TOUCH_EDGE_PX || y > 1279 - SWEET_TOUCH_EDGE_PX;
++		    y < SWEET_TOUCH_EDGE_PX || y > 1519 - SWEET_TOUCH_EDGE_PX;
+ #else
+ 		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > 1079 - SWEET_TOUCH_EDGE_PX ||
+ 		    y < SWEET_TOUCH_EDGE_PX || y > 2399 - SWEET_TOUCH_EDGE_PX;
