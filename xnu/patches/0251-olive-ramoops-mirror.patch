@@ -14,7 +14,7 @@ diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
 --- a/osfmk/arm64/sweet_early.c
 +++ b/osfmk/arm64/sweet_early.c
 @@ -169,6 +169,43 @@ sweet_early_clear_row(void)
- 	}
+ #endif
  }
  
 +/* olive: ramoops mirror of the early console (port from ios-pine pe_serial).

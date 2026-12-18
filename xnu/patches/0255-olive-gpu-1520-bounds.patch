@@ -1,0 +1,31 @@
+Subject: [PATCH 0255] olive: raise GPU UI static bounds for 1520 panel
+
+0253 raises SGPU_RENDER_HEIGHT 1280 -> 1520 (olive panel). The GPU UI
+import/state structures size their page arrays from SGPU_RENDER_BYTES,
+so they grow by 1520/1280 and trip the santoni static asserts that
+bounded them for the 1280 panel. Raise the bounds to the next whole
+page counts that fit the 1520 geometry (2->3 pages import control,
+12->15 pages UI state); allocations themselves are sized directly
+from SGPU_RENDER_BYTES and are unchanged.
+diff --git a/bsd/dev/santoni_gpu.c b/bsd/dev/santoni_gpu.c
+--- a/bsd/dev/santoni_gpu.c
++++ b/bsd/dev/santoni_gpu.c
+@@ -1276,7 +1276,7 @@
+ static uint64_t sgpu_ui_import_pas[SGPU_RENDER_BYTES/SGPU_PAGE];
+ static struct sgpu_ui_image sgpu_ui_import;
+ _Static_assert(sizeof(sgpu_ui_import)+sizeof(sgpu_ui_import_pas)+sizeof(sgpu_ui_lock)+
+-    sizeof(sgpu_ui_enabled)+sizeof(sgpu_ui_published)<=2*SGPU_PAGE,"bounded UI import control");
++    sizeof(sgpu_ui_enabled)+sizeof(sgpu_ui_published)<=3*SGPU_PAGE,"bounded UI import control (olive 1520)");
+ 
+ static bool __attribute__((noinline)) sgpu_ui_options(uint32_t mode)
+ {
+diff --git a/bsd/dev/santoni_gpu_core.c b/bsd/dev/santoni_gpu_core.c
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -2552,5 +2552,5 @@
+ } sgpu_ui;
+-_Static_assert(sizeof(sgpu_ui)<=12*SGPU_PAGE,"bounded UI state and two source PA snapshots");
++_Static_assert(sizeof(sgpu_ui)<=15*SGPU_PAGE,"bounded UI state and two source PA snapshots (olive 1520)");
+ 
+ void __attribute__((noinline)) sgpu_ui_snapshot(struct sgpu_ui_result *r)
+ {
