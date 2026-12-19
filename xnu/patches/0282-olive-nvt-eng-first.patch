@@ -1,0 +1,61 @@
+Subject: [PATCH 0282] olive: eng-reset before trim (moto SPI probe order) + CRC bank readbacks
+
+BLD CRC engine never starts (flags/result zero) after our
+download. Moto SPI probe does eng-reset while TP_RST is low
+*before* trim identification, then RST high + 20 ms; our probe
+did a plain 10/150 ms pulse first. Reorder to the moto sequence
+and dump the programmed CRC bank registers (DES/LENGTH for
+ILM/DLM, CRC_EN) plus CRC-flag poll progress to verify the
+bank programming actually landed.
+diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
+--- a/bsd/dev/olive_nvt_touch.c
++++ b/bsd/dev/olive_nvt_touch.c
+@@ -368,6 +368,20 @@
+ 	nvt_set_bld_crc_bank(0x3F12Cu, nvt_fw_word(fwdata, 16),
+ 	    0x3F130u, nvt_fw_word(fwdata, 20), 0x3F104u,
+ 	    nvt_fw_word(fwdata, 0x1C));
++	{
++		uint8_t rb[5] = { 0 };
++		uint8_t en = 0;
++		nvt_read_regs(0x3F128u, (uint8_t)(0x3F128u & 0x7Fu), rb, 3);
++		printf("OLIVE NVT: bank ILM des=%02x %02x %02x\n", rb[0], rb[1], rb[2]);
++		nvt_read_regs(0x3F118u, (uint8_t)(0x3F118u & 0x7Fu), rb, 2);
++		printf("OLIVE NVT: bank ILM len=%02x %02x\n", rb[0], rb[1]);
++		nvt_read_regs(0x3F12Cu, (uint8_t)(0x3F12Cu & 0x7Fu), rb, 3);
++		printf("OLIVE NVT: bank DLM des=%02x %02x %02x\n", rb[0], rb[1], rb[2]);
++		nvt_read_regs(0x3F130u, (uint8_t)(0x3F130u & 0x7Fu), rb, 2);
++		printf("OLIVE NVT: bank DLM len=%02x %02x\n", rb[0], rb[1]);
++		nvt_read_regs(0x3F30Eu, (uint8_t)(0x3F30Eu & 0x7Fu), &en, 1);
++		printf("OLIVE NVT: bank CRC_EN before enable=%02x\n", en);
++	}
+ 	/* parse bin header (downstream nvt_spi_bin_header_parser) */
+ 	end = nvt_fw_word(fwdata, 0);
+ 	{
+@@ -442,6 +456,8 @@
+ 				fl = fb[0];
+ 			if (fl & 0x04u)
+ 				break;
++			if ((t % 50) == 49)
++				printf("OLIVE NVT: crc poll t=%d flags=%02x\n", t + 1, fl);
+ 			delay(10000);
+ 		}
+ 		printf("OLIVE NVT: crc flags after boot_ready = %02x\n", fl);
+@@ -624,12 +640,15 @@
+ 	nvt_wr(nvt_qup, SPI_CONFIG, 0);
+ 	nvt_wr(nvt_qup, SPI_IO_CONTROL, SPI_IO_NO_TRI);
+ 
+-	/* hw reset pulse: low 10 ms, high 150 ms (pine timing) */
++	/* HW reset + eng reset while RST low (moto SPI probe order):
++	 * RST low -> eng cmd (0x5A @ ENG_RST) -> RST high -> 20 ms. */
+ 	nvt_wr(nvt_rst, 0, (1u << 9)); /* output enable */
+ 	nvt_wr(nvt_rst, 4, 0);
+-	delay(10000);
++	delay(1000);
++	nvt_write_addr(NVT_ENG_RST_ADDR, 0x5A);
++	delay(1000);
+ 	nvt_wr(nvt_rst, 4, (1u << 1));
+-	delay(150000);
++	delay(20000);
+ 
+ 	uint8_t state = 0;
+ 	/* FW download: the olive NT36525B has no resident FW accessible in
