@@ -1,0 +1,226 @@
+Subject: [PATCH 0277] olive: replace simple FW download with HW-CRC flow
+
+Segment data lands byte-perfect (full readback) but the chip
+never leaves bootloader mode after simple-path boot-ready, and
+eng-reset stages (E3) knock it into a 0xFE limbo. Our trim
+pattern selects the NT36672A entry (hw_crc=1) ahead of the
+NT36525 fallback in trim tables, so use the HW-CRC download flow
+from a clean state: eng reset -> bootloader reset -> set_bld_hw_crc
+banks (ILM/DLM DES/LENGTH/G_CHECKSUM from bin CRCs) -> write
+segments -> bld_crc_enable (0x3F30E bit7) -> fw_crc_enable (clear
+reset status + HOST_CMD 0xAE) -> BOOT_RDY left high (no POR_CD).
+Drop the E1-E3/F1 staged attempts; reset-state poll follows.
+diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
+--- a/bsd/dev/olive_nvt_touch.c
++++ b/bsd/dev/olive_nvt_touch.c
+@@ -353,7 +353,10 @@
+ 	uint32_t end, info_sec_num = 0, ovly_sec_num = 0, partitions, list;
+ 	uint32_t dlm_bin = 0;
+ 
+-	/* eng reset with TP_RST low, then high */
++	/* HW-CRC download flow (moto nvt_spi_download_firmware_hw_crc):
++	 * eng reset (TP_RST low) -> bootloader reset -> set_bld_hw_crc
++	 * banks -> write segments -> bld_crc_enable -> fw_crc_enable ->
++	 * BOOT_RDY left high (no POR_CD in this flow). */
+ 	nvt_wr(nvt_rst, 4, 0);
+ 	delay(1000);
+ 	if (nvt_write_addr(NVT_ENG_RST_ADDR, 0x5A) != 0)
+@@ -361,14 +364,16 @@
+ 	delay(1000);
+ 	nvt_wr(nvt_rst, 4, (1u << 1));
+ 	delay(10000);
+-	/* bootloader reset + disable SPI RD_FAST */
+ 	if (nvt_write_addr(0x3F0FEu, 0x69) != 0)
+ 		printf("OLIVE NVT: bootloader reset write failed\n");
+ 	delay(5000);
+ 	nvt_write_addr(NVT_RD_FAST_ADDR, 0x00);
+-	/* clear FW reset status */
+-	nvt_write_addr(NVT_EVENT_BUF | NVT_MAP_RESET, 0x00);
+-
++	nvt_set_bld_crc_bank(0x3F128u, nvt_fw_word(fwdata, 4),
++	    0x3F118u, nvt_fw_word(fwdata, 8), 0x3F100u,
++	    nvt_fw_word(fwdata, 0x18));
++	nvt_set_bld_crc_bank(0x3F12Cu, nvt_fw_word(fwdata, 16),
++	    0x3F130u, nvt_fw_word(fwdata, 20), 0x3F104u,
++	    nvt_fw_word(fwdata, 0x1C));
+ 	/* parse bin header (downstream nvt_spi_bin_header_parser) */
+ 	end = nvt_fw_word(fwdata, 0);
+ 	{
+@@ -386,7 +391,6 @@
+ 	partitions = 2 + info_sec_num + ovly_sec_num;
+ 	printf("OLIVE NVT: fw download partitions=%u info=%u ovly=%u end=%#x\n",
+ 	    partitions, info_sec_num, ovly_sec_num, end);
+-
+ 	for (list = 0; list < partitions; list++) {
+ 		uint32_t sram_addr, size, bin_addr;
+ 		if (list < 2) {
+@@ -415,7 +419,6 @@
+ 		}
+ 		printf("OLIVE NVT: seg %u sram=%#x size=%u bin=%#x\n",
+ 		    list, sram_addr, size, bin_addr);
+-		/* downstream writes size+1 bytes per segment */
+ 		if (nvt_write_sram(fwdata, sram_addr, size + 1, bin_addr) != 0) {
+ 			printf("OLIVE NVT: segment %u write failed\n", list);
+ 			return -4;
+@@ -423,24 +426,19 @@
+ 		if (list == 0 || list == 1)
+ 			nvt_readback_check(fwdata, sram_addr, bin_addr,
+ 			    list == 0 ? "ILM" : "DLM");
+-		{
+-			char nm[16];
+-			snprintf(nm, sizeof(nm), "seg%u", list);
+-			nvt_verify_segment(fwdata, sram_addr, size + 1, bin_addr, nm);
+-		}
+-	}
+-	/* boot ready + POR CD (non-HW-CRC path) */
++	}
++	/* bld_crc_enable: BLD_CRC_EN (0x3F30E) bit7 set */
++	{
++		uint8_t v = 0;
++		nvt_read_regs(0x3F30Eu, (uint8_t)(0x3F30Eu & 0x7Fu), &v, 1);
++		nvt_write_addr(0x3F30Eu, (uint8_t)(v | 0x80u));
++	}
++	/* fw_crc_enable: clear reset status + HOST_CMD 0xAE */
++	nvt_write_addr(NVT_EVENT_BUF | NVT_MAP_RESET, 0x00);
++	nvt_write_addr(NVT_EVENT_BUF | 0x50u, 0xAE);
++	/* boot ready (HW-CRC flow: BOOT_RDY left high, no POR_CD) */
+ 	nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);
+ 	delay(5000);
+-	nvt_write_addr(NVT_BOOT_RDY_ADDR, 0);
+-	nvt_write_addr(NVT_POR_CD_ADDR, 0xA0);
+-	{
+-		uint8_t trim2[6] = { 0 };
+-		int rc2 = nvt_read_regs(NVT_CHIP_VER_TRIM_ADDR,
+-		    (uint8_t)(NVT_CHIP_VER_TRIM_ADDR & 0xFFu), trim2, sizeof(trim2));
+-		printf("OLIVE NVT: trim-after-bootready rc=%d %02x %02x %02x %02x %02x %02x\n",
+-		    rc2, trim2[0], trim2[1], trim2[2], trim2[3], trim2[4], trim2[5]);
+-	}
+ 	return 0;
+ }
+ 
+@@ -602,125 +600,6 @@
+ 	{
+ 		int rc_dl = nvt_download_firmware();
+ 		printf("OLIVE NVT: fw download rc=%d\n", rc_dl);
+-	/* Staged FW-entry attempts after boot-ready (download rc above):
+-	 * E1 fw_crc_enable (clear reset status + HOST_CMD 0xAE) + BOOT_RDY
+-	 *    left high (HW-CRC download flow);
+-	 * E2 sw-reset-idle (0xAA to SWRST_N8);
+-	 * E3 eng-reset + boot-ready/POR_CD repeat.
+-	 * Poll reset-complete after each; trim re-read distinguishes
+-	 * bootloader mode (trim 0x0B..) from FW mode. */
+-	for (int stage = 1; stage <= 3; stage++) {
+-		uint8_t tb[6] = { 0 };
+-		if (state >= NVT_RST_REK && state <= NVT_RST_MAX)
+-			break;
+-		if (stage == 1) {
+-			nvt_write_addr(NVT_EVENT_BUF | NVT_MAP_RESET, 0x00);
+-			nvt_write_addr(NVT_EVENT_BUF | 0x50u, 0xAE);
+-			nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);
+-		} else if (stage == 2) {
+-			nvt_write_addr(0x3F0FEu, 0xAA);
+-			delay(20000);
+-		} else {
+-			nvt_wr(nvt_rst, 4, 0);
+-			delay(1000);
+-			nvt_write_addr(NVT_ENG_RST_ADDR, 0x5A);
+-			delay(1000);
+-			nvt_wr(nvt_rst, 4, (1u << 1));
+-			delay(10000);
+-			nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);
+-			delay(5000);
+-			nvt_write_addr(NVT_BOOT_RDY_ADDR, 0);
+-			nvt_write_addr(NVT_POR_CD_ADDR, 0xA0);
+-		}
+-		for (int p = 0; p < 150; p++) {
+-			uint8_t rb[5] = { 0 };
+-			if (nvt_read_regs(NVT_EVENT_BUF | NVT_MAP_RESET,
+-			    NVT_MAP_RESET, rb, sizeof(rb)) == 0)
+-				state = rb[0];
+-			if (state >= NVT_RST_REK && state <= NVT_RST_MAX)
+-				break;
+-			delay(10000);
+-		}
+-		nvt_read_regs(NVT_CHIP_VER_TRIM_ADDR,
+-		    (uint8_t)(NVT_CHIP_VER_TRIM_ADDR & 0xFFu), tb, sizeof(tb));
+-		printf("OLIVE NVT: fw-enter E%d -> rst=0x%02x trim=%02x %02x %02x\n",
+-		    stage, state, tb[0], tb[3], tb[4]);
+-	}
+-	}
+-	/* F1: HW-CRC download redo (moto nvt_spi_download_firmware_hw_crc):
+-	 * eng reset -> bootloader reset -> set_bld_hw_crc banks (ILM/DLM
+-	 * DES/LEN/G_CHECKSUM from bin header CRCs at 0x18/0x1C) -> rewrite
+-	 * all segments -> bld_crc_enable (0x3F30E bit7) -> fw_crc_enable
+-	 * (clear reset status + HOST_CMD 0xAE) -> BOOT_RDY=1 left high. */
+-	if (!(state >= NVT_RST_REK && state <= NVT_RST_MAX)) {
+-		const uint8_t *fwdata = olive_nvt_fw;
+-		uint32_t end = nvt_fw_word(fwdata, 0);
+-		uint32_t info_sec_num = 0, ovly_sec_num = 0, partitions, list;
+-		uint32_t dlm_bin = 0;
+-		{
+-			int cascade = (fwdata[0x20] & 0x02) >> 1;
+-			uint32_t pos = 0x30;
+-			while (pos < (cascade ? end / 2 : end)) {
+-				info_sec_num++;
+-				pos += 0x10;
+-			}
+-			if (cascade)
+-				info_sec_num++;
+-		}
+-		if ((fwdata[0x28] & 0x10) != 0)
+-			ovly_sec_num = fwdata[0x28] & 0x0Fu;
+-		partitions = 2 + info_sec_num + ovly_sec_num;
+-		nvt_wr(nvt_rst, 4, 0);
+-		delay(1000);
+-		nvt_write_addr(NVT_ENG_RST_ADDR, 0x5A);
+-		delay(1000);
+-		nvt_wr(nvt_rst, 4, (1u << 1));
+-		delay(10000);
+-		nvt_write_addr(0x3F0FEu, 0x69);
+-		delay(5000);
+-		nvt_write_addr(NVT_RD_FAST_ADDR, 0x00);
+-		nvt_set_bld_crc_bank(0x3F128u, nvt_fw_word(fwdata, 4),
+-		    0x3F118u, nvt_fw_word(fwdata, 8), 0x3F100u,
+-		    nvt_fw_word(fwdata, 0x18));
+-		nvt_set_bld_crc_bank(0x3F12Cu, nvt_fw_word(fwdata, 16),
+-		    0x3F130u, nvt_fw_word(fwdata, 20), 0x3F104u,
+-		    nvt_fw_word(fwdata, 0x1C));
+-		for (list = 0; list < partitions; list++) {
+-			uint32_t sram_addr, size, bin_addr;
+-			if (list < 2) {
+-				bin_addr = nvt_fw_word(fwdata, list * 12);
+-				sram_addr = nvt_fw_word(fwdata, 4 + list * 12);
+-				size = nvt_fw_word(fwdata, 8 + list * 12);
+-				if (list == 1)
+-					dlm_bin = bin_addr;
+-			} else if (list < 2 + info_sec_num) {
+-				uint32_t pos = 0x30 + 0x10 * (list - 2);
+-				sram_addr = nvt_fw_word(fwdata, pos);
+-				size = nvt_fw_word(fwdata, pos + 4);
+-				bin_addr = nvt_fw_word(fwdata, pos + 8);
+-			} else {
+-				uint32_t pos = dlm_bin + 0x10 * (list - 2 - info_sec_num);
+-				sram_addr = nvt_fw_word(fwdata, pos);
+-				size = nvt_fw_word(fwdata, pos + 4);
+-				bin_addr = nvt_fw_word(fwdata, pos + 8);
+-			}
+-			if (size == 0)
+-				continue;
+-			if (nvt_write_sram(fwdata, sram_addr, size + 1, bin_addr) != 0) {
+-				printf("OLIVE NVT: F1 seg %u write failed\n", list);
+-				break;
+-			}
+-		}
+-		{
+-			uint8_t v = 0;
+-			nvt_read_regs(0x3F30Eu, (uint8_t)(0x3F30Eu & 0x7Fu), &v, 1);
+-			nvt_write_addr(0x3F30Eu, (uint8_t)(v | 0x80u));
+-		}
+-		nvt_write_addr(NVT_EVENT_BUF | NVT_MAP_RESET, 0x00);
+-		nvt_write_addr(NVT_EVENT_BUF | 0x50u, 0xAE);
+-		nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);
+-		printf("OLIVE NVT: fw-enter F1 (hw_crc) done\n");
+-	}
+ 	for (int i = 0; i < 300; i++) {
+ 		uint8_t rb[5] = { 0 };
+ 		if (nvt_read_regs(NVT_EVENT_BUF | NVT_MAP_RESET,
