@@ -5,8 +5,9 @@ already carries an equivalent BARY rework). The remaining 0241 ir3
 changes are NOT upstream and are re-applied here against the actual
 file: string.h include, WRITE_SAM borrowed exemption, ss-loop
 borrowed clear, static execution+memset, END pending-check removal,
-and the IR3_SWZ (cat1 swap) case. The BARY and SAM-lane hunks of 0241
-are already upstream in equivalent form and are omitted.
+the IR3_SWZ (cat1 swap) case, and its enum+rule entries in
+santoni_gpu_ir3_rules.h. The BARY and SAM-lane hunks of 0241 are
+already upstream in equivalent form and are omitted.
 diff --git a/bsd/dev/santoni_gpu_ir3.c b/bsd/dev/santoni_gpu_ir3.c
 --- a/bsd/dev/santoni_gpu_ir3.c
 +++ b/bsd/dev/santoni_gpu_ir3.c
@@ -80,3 +81,23 @@ diff --git a/bsd/dev/santoni_gpu_ir3.c b/bsd/dev/santoni_gpu_ir3.c
              break;
          }
          case IR3_CAT2_1SRC:
+diff --git a/bsd/dev/santoni_gpu_ir3_rules.h b/bsd/dev/santoni_gpu_ir3_rules.h
+--- a/bsd/dev/santoni_gpu_ir3_rules.h
++++ b/bsd/dev/santoni_gpu_ir3_rules.h
+@@ -1,7 +1,7 @@
+ /* Generated from Mesa25.0.7 IR3 XML (Google, MIT); ugg QuartzCore/GLES2+3 subset. */
+ enum ir3_kind {
+     IR3_NOP,IR3_END,IR3_KILL,IR3_JUMP,IR3_BR,
+-    IR3_MOV_IMMED,IR3_MOV_CONST,IR3_MOV_GPR,
++    IR3_MOV_IMMED,IR3_MOV_CONST,IR3_MOV_GPR,IR3_SWZ,
+     IR3_CAT2_1SRC,IR3_CAT2_2SRC,IR3_BARY,IR3_FLAT,
+     IR3_CAT3_FULL,IR3_CAT3_HALF,
+     IR3_CAT4_SFU,
+@@ -19,6 +19,7 @@
+  {UINT64_C(0xe660040000000000),UINT64_C(0x2040000000000000),IR3_MOV_IMMED},/* mov/cov-immed */
+  {UINT64_C(0xe6600400fffff800),UINT64_C(0x2020000000000000),IR3_MOV_CONST},/* mov/cov-const */
+  {UINT64_C(0xe6600400fffffb00),UINT64_C(0x2000000000000000),IR3_MOV_GPR},  /* mov/cov-gpr */
++ {UINT64_C(0xe6600400ff000000),UINT64_C(0x2400000000000000),IR3_SWZ},      /* swz */
+  {UINT64_C(0xe7e4000000000000),UINT64_C(0x4720000000000000),IR3_BARY},     /* bary.f */
+  {UINT64_C(0xe7e4000000000000),UINT64_C(0x4724000000000000),IR3_FLAT},     /* flat.b */
+  {UINT64_C(0xe7e0000000000000),UINT64_C(0x4000000000000000),IR3_CAT2_2SRC},/* add.f */
