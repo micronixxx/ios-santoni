@@ -60,12 +60,14 @@ diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -1290,7 +1290,7 @@
+@@ -1290,9 +1290,7 @@
  			}
  				static unsigned olive_scale_total;
  				olive_scale_total++;
 -				if (olive_scale_total == 20 || olive_scale_total == 50 ||
+-				    olive_scale_total == 100 || olive_scale_total == 200 ||
+-				    olive_scale_total == 500 || olive_scale_total == 1000) {
 +				if (olive_scale_total >= 3 && olive_scale_total <= 10) {
- 				    olive_scale_total == 100 || olive_scale_total == 200 ||
- 				    olive_scale_total == 500 || olive_scale_total == 1000) {
  					const uint8_t *sp0 = (const uint8_t *)(src + s->offset);
+ 					const uint8_t *spc = sp0 + (uint64_t)(sy + h / 2) * s->bytesPerRow +
+ 					    (uint64_t)(sx + w / 2) * 4;
