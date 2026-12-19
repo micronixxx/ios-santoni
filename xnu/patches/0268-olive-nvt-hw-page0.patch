@@ -1,0 +1,23 @@
+Subject: [PATCH 0268] olive: set xdata page 0 before HW-reg writes (bootloader/sw reset)
+
+nvt_write_hw_reg0 wrote register 0 at whatever xdata page was last
+set. The first bootloader reset worked from the power-on page 0,
+but the second one (after the chip-ver-trim read left the page at
+0x3F004) wrote 0x69 into the trim page instead of HW reg 0, so the
+chip never left bootloader mode: reset-state polls and FW-info
+reads returned 0xFF indefinitely. Set page 0 before every HW-reg
+write, like the downstream SPI reset helpers.
+diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
+--- a/bsd/dev/olive_nvt_touch.c
++++ b/bsd/dev/olive_nvt_touch.c
+@@ -223,7 +223,7 @@
+ nvt_write_hw_reg0(uint8_t val)
+ {
+ 	uint8_t cmd[2] = { 0x00u, val };
+-	return nvt_write_cmd(cmd, sizeof(cmd));
++	if (nvt_set_page(0) != 0)
+		return -1;
+	return nvt_write_cmd(cmd, sizeof(cmd));
+ }
+ 
+ /* Stage 2: poll the event buffer (downstream nt36xxx POINT_DATA_LEN=65,
