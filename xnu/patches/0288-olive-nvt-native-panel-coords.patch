@@ -1,0 +1,33 @@
+Subject: [PATCH 0288] olive: NVT touch coords are native 720x1520 panel pixels
+
+0287 scaled touch x/y to 1080x2400, but the SANTONI/olive build of
+SweetHIDTouch uses fLogicalW/H=720x1520 (0253), clamps to 719x1519
+(0258) and normalizes (x+0)/720, (y+0)/1520. Pass the panel scale
+719/1519 directly; otherwise taps land in the lower right (center
+raw 376,846 became 564,1336 instead of 375,845) and large areas clamp
+to the (719,1519) edge.
+
+diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
+--- a/bsd/dev/olive_nvt_touch.c
++++ b/bsd/dev/olive_nvt_touch.c
+@@ -539,14 +539,12 @@
+ 			unsigned y = ((unsigned)pd[base + 2] << 4) | (pd[base + 3] & 0x0Fu);
+ 			if (x > nvt_absx || y > nvt_absy)
+ 				continue;
+-			int px = nvt_absx ? (int)((uint64_t)x * 1079u /
+-			    (nvt_absx - 1u)) : (int)x;
+-			int py = nvt_absy ? (int)((uint64_t)y * 2399u /
+-			    (nvt_absy - 1u)) : (int)y;
+-			if (px > 1079)
+-				px = 1079;
+-			if (py > 2399)
+-				py = 2399;
++			int px = nvt_absx ? (int)(x * 719u / nvt_absx) : (int)x;
++			int py = nvt_absy ? (int)(y * 1519u / nvt_absy) : (int)y;
++			if (px > 719)
++				px = 719;
++			if (py > 1519)
++				py = 1519;
+ 			seen[finger] = true;
+ 			bool was = down[finger];
+ 			if (!was || px != lastx[finger] || py != lasty[finger]) {
