@@ -1,0 +1,60 @@
+Subject: [PATCH 0275] olive: full-segment SRAM readback verification after FW download
+
+Segment-head readbacks passed but the chip still does not enter FW
+mode after boot-ready/eng-reset stages (reset-state 0xFE, trim
+unreadable after E3). Verify every byte of every written segment
+in SRAM and report mismatch counts/first-bad offsets to distinguish
+mid-segment write corruption from entry-protocol issues.
+diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
+--- a/bsd/dev/olive_nvt_touch.c
++++ b/bsd/dev/olive_nvt_touch.c
+@@ -265,6 +265,37 @@
+ 	}
+ 	return 0;
+ }
++static int
++nvt_verify_segment(const uint8_t *fwdata, uint32_t sram_addr, uint32_t size,
++    uint32_t bin_addr, const char *name)
++{
++	static uint8_t rb[1025];
++	uint32_t mismatches = 0;
++	uint32_t first_bad = 0xFFFFFFFFu;
++	while (size > 0) {
++		uint32_t chunk = size > 64u ? 64u : size;
++		int rc;
++		rc = nvt_read_regs(sram_addr, (uint8_t)(sram_addr & 0x7Fu), rb, chunk);
++		if (rc != 0) {
++			printf("OLIVE NVT: verify %s read rc=%d at %#x\n", name, rc, sram_addr);
++			return -1;
++		}
++		for (uint32_t i = 0; i < chunk; i++) {
++			if (rb[i] != fwdata[bin_addr + i]) {
++				if (first_bad == 0xFFFFFFFFu)
++					first_bad = sram_addr + i;
++				mismatches++;
++			}
++		}
++		sram_addr += chunk;
++		bin_addr += chunk;
++		size -= chunk;
++	}
++	printf("OLIVE NVT: verify %s mismatches=%u first_bad=%#x\n", name,
++	    mismatches, first_bad);
++	return mismatches ? -2 : 0;
++}
++
+ 
+ static inline uint32_t
+ nvt_fw_word(const uint8_t *fwdata, uint32_t off)
+@@ -369,6 +400,11 @@
+ 		if (list == 0 || list == 1)
+ 			nvt_readback_check(fwdata, sram_addr, bin_addr,
+ 			    list == 0 ? "ILM" : "DLM");
++		{
++			char nm[16];
++			snprintf(nm, sizeof(nm), "seg%u", list);
++			nvt_verify_segment(fwdata, sram_addr, size + 1, bin_addr, nm);
++		}
+ 	}
+ 	/* boot ready + POR CD (non-HW-CRC path) */
+ 	nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);
