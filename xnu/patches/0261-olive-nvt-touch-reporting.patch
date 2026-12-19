@@ -1,0 +1,192 @@
+Subject: [PATCH 0261] olive: NVT36525 touch reporting (stage 2) + skip santoni I2C touch thread
+
+Stage 2 of olive touch: after a sane FW-info read, spawn a poll
+thread that reads the NT36525 event buffer (0x11A00, 65 bytes,
+downstream nt36xxx point format: 10 slots x 6 bytes, id/type byte0,
+12-bit x/y split across bytes 1-3), scales coordinates from the
+chip abs-max to the 720x1520 panel, and reports via
+sweet_hid_touch(). Rate-limited touch/release logging for bring-up.
+FW-info checksum failure falls back to downstream abs defaults
+(1080x2408); a failed FW-info read does not start the thread.
+
+The santoni FT5435/Goodix thread (santoni_keys_thread) bitbangs I2C
+on PIN_SDA/PIN_SCL (olive GPIO10/11 = SPI CS0/SCLK) and drives the
+touch reset/INT pins; with olivetouch=1 it now exits immediately.
+Buttons are unaffected (santoni_buttons_thread + 0259 poll them).
+diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
+--- a/bsd/dev/olive_nvt_touch.c
++++ b/bsd/dev/olive_nvt_touch.c
+@@ -1,7 +1,9 @@
+ /*
+  * olive (Redmi 8, SDM439) Novatek NVT36525B touch probe over BLSP1 QUP3 SPI.
+- * Stage 1 bring-up: QUP SPI init, reset pulse, FW-info/PID/reset-state
+- * register reads (no event reporting yet). Gated by boot-arg olivetouch=1.
++ * Stage 1 bring-up: QUP SPI init, reset pulse, FW-info/PID reads.
++ * Stage 2: poll thread reads the event buffer at 0x11A00 (65 bytes,
++ * downstream nt36xxx point format) and reports panel coordinates
++ * via sweet_hid_touch(). Gated by olivetouch=1 + sane FW info.
+  * Protocol from downstream nt36xxx.c (Xiaomi SDM439): set_page via
+  * 0xFF + addr>>15, addr>>7; reads return data at RX byte 2; event buffer
+  * at 0x11A00 (NT36525 map). QUP SPI programming follows mainline spi-qup
+@@ -15,6 +17,7 @@
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern void delay(int usec);
+ void olive_nvt_init(void);
++extern void sweet_hid_touch(int finger, int down, int x, int y);
+ 
+ #define NVT_GCC_VOTE_PA   0x01845000ULL /* +0x04 BLSP1_AHB enable (bit 10) */
+ #define NVT_GCC_QUP3_PA   0x01804000ULL /* CMD+0x00 CFG+0x04 M+0x08 N+0x0c D+0x10 CBCR+0x20 */
+@@ -69,6 +72,7 @@
+ 
+ static vm_offset_t nvt_qup, nvt_rst;
+ static bool nvt_started;
++static unsigned nvt_absx, nvt_absy;
+ 
+ static inline uint32_t nvt_rd(vm_offset_t b, uint32_t o)
+ {
+@@ -195,7 +199,7 @@
+ {
+ 	if (nvt_set_page(page_addr) != 0)
+ 		return -1;
+-	uint8_t tx[64], rx[64];
++	uint8_t tx[80], rx[80];
+ 	unsigned total = n + 2;
+ 	if (total > sizeof(tx))
+ 		return -2;
+@@ -209,6 +213,86 @@
+ 	return 0;
+ }
+ 
++/* Stage 2: poll the event buffer (downstream nt36xxx POINT_DATA_LEN=65,
++ * 10 slots x 6 bytes: id<<3|type, x/y 12-bit split across bytes 1-3).
++ * type 1 = down-enter, 2 = moving; missing slot = finger up. Coordinates
++ * are scaled from chip abs-max to the 720x1520 panel. */
++static void
++olive_nvt_thread(void *param, wait_result_t wr)
++{
++	bool down[10] = { false };
++	int lastx[10] = { 0 }, lasty[10] = { 0 };
++	unsigned logged = 0, errors = 0;
++
++	__unused(param);
++	__unused(wr);
++	printf("OLIVE NVT: poll thread start abs=%ux%u\n", nvt_absx, nvt_absy);
++	for (;;) {
++		uint8_t pd[65];
++		if (nvt_read_regs(NVT_EVENT_BUF, 0, pd, sizeof(pd)) != 0) {
++			if (++errors <= 5 || (errors % 500) == 0)
++				printf("OLIVE NVT: event read failed (total %u)\n", errors);
++			delay(16000);
++			continue;
++		}
++		bool recovery = true;
++		for (int i = 0; i < 6; i++) {
++			if (pd[i] != 0x77)
++				recovery = false;
++		}
++		if (recovery) {
++			delay(16000);
++			continue;
++		}
++		bool seen[10] = { false };
++		for (int i = 0; i < 10; i++) {
++			unsigned base = 6u * (unsigned)i;
++			unsigned id = pd[base] >> 3;
++			unsigned type = pd[base] & 7u;
++			if (id == 0 || id > 10)
++				continue;
++			if (type != 1 && type != 2)
++				continue;
++			unsigned finger = id - 1;
++			unsigned x = ((unsigned)pd[base + 1] << 4) | ((unsigned)pd[base + 3] >> 4);
++			unsigned y = ((unsigned)pd[base + 2] << 4) | (pd[base + 3] & 0x0Fu);
++			if (x > nvt_absx || y > nvt_absy)
++				continue;
++			int px = nvt_absx ? (int)(x * 719u / nvt_absx) : (int)x;
++			int py = nvt_absy ? (int)(y * 1519u / nvt_absy) : (int)y;
++			if (px > 719)
++				px = 719;
++			if (py > 1519)
++				py = 1519;
++			seen[finger] = true;
++			bool was = down[finger];
++			if (!was || px != lastx[finger] || py != lasty[finger]) {
++				down[finger] = true;
++				lastx[finger] = px;
++				lasty[finger] = py;
++				sweet_hid_touch((int)finger, 1, px, py);
++				if (!was && logged < 30) {
++					logged++;
++					printf("OLIVE NVT: touch id=%u raw=%u,%u panel=%d,%d\n",
++					    id, x, y, px, py);
++				}
++			}
++		}
++		for (int f = 0; f < 10; f++) {
++			if (down[f] && !seen[f]) {
++				down[f] = false;
++				sweet_hid_touch(f, 0, lastx[f], lasty[f]);
++				if (logged < 30) {
++					logged++;
++					printf("OLIVE NVT: release id=%d panel=%d,%d\n",
++					    f + 1, lastx[f], lasty[f]);
++				}
++			}
++		}
++		delay(16000);
++	}
++}
++
+ void
+ olive_nvt_init(void)
+ {
+@@ -286,4 +370,26 @@
+ 	    "xnum=%u ynum=%u abs=%ux%u pid_rc=%d pid=0x%04x\n",
+ 	    state, rc_fw, fw[0], fw[1], (fw[0] + fw[1] == 0xFF) ? 1 : 0,
+ 	    fw[2], fw[3], absx, absy, rc_pid, pid);
+-}
++
++	if (rc_fw != 0) {
++		printf("OLIVE NVT: fwinfo read failed, poll thread not started\n");
++		return;
++	}
++	if (fw[0] + fw[1] == 0xFF) {
++		nvt_absx = absx;
++		nvt_absy = absy;
++	} else {
++		nvt_absx = 1080;
++		nvt_absy = 2408;
++		printf("OLIVE NVT: fwinfo checksum bad, abs defaults %ux%u\n",
++		    nvt_absx, nvt_absy);
++	}
++	{
++		thread_t thread;
++		if (kernel_thread_start(olive_nvt_thread, NULL, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		} else {
++			printf("OLIVE NVT: poll thread start failed\n");
++		}
++	}
++}
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -4681,6 +4681,18 @@
+ static void
+ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ {
++	/* olive: Novatek SPI touch (olivetouch=1) owns the reset/INT pins
++	 * and the SPI bus on what are PIN_SDA/PIN_SCL here; the FT/Goodix
++	 * I2C bitbang below would fight the SPI transfers. Buttons run in
++	 * santoni_buttons_thread regardless. */
++	{
++		int olive_touch = 0;
++		(void)PE_parse_boot_argn("olivetouch", &olive_touch, sizeof(olive_touch));
++		if (olive_touch != 0) {
++			printf("SANTONI KEYS: touch thread skipped (olivetouch=1)\n");
++			return;
++		}
++	}
+ 	vm_offset_t tlmm = ml_io_map(TLMM_BASE_PHYS, TLMM_MAP_SIZE);
+ 	if (!tlmm) {
+ 		printf("SANTONI KEYS: failed to map TLMM MMIO\n");
