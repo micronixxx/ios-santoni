@@ -1,0 +1,26 @@
+Subject: [PATCH 0262] olive: start NVT touch init from santoni_sdhci_init (live SANTONI path)
+
+olive_nvt_init() was only called from sweet_touch_init(), whose sole
+caller is sweet_ufs_init() behind sweet_ufs_rootdev (ufsroot0). On
+SANTONI/emmcroot0 boots IOFindBSDRoot uses santoni_sdhci_rootdev, so
+the Novatek probe/poll thread never ran on olive (no OLIVE NVT lines
+in any boot log). Call olive_nvt_init() at the end of
+santoni_sdhci_init(), next to santoni_keys_start(); it gates itself
+on olivetouch=1.
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -2841,6 +2841,13 @@
+ 	/* Private console log area on SYSTEM, if the partition is there. */
+ 	santoni_log_start();
+ 	santoni_keys_start();
++	/* olive Novatek SPI touch: its sweet_touch_init() caller in sweet_ufs
++	 * is dead on the emmcroot0/SANTONI path (ufsroot0 only), so start the
++	 * probe/poll thread here. olive_nvt_init gates itself on olivetouch=1. */
++	{
++		extern void olive_nvt_init(void);
++		olive_nvt_init();
++	}
+ 	return 0;
+ }
+ 
