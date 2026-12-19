@@ -50,7 +50,7 @@ diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
  		delay(10000);
  	}
  	printf("OLIVE NVT: after download rst=0x%02x\n", state);
-+fw_ready:
++fw_ready:;
  	uint8_t fw[16] = { 0 };
  	int rc_fw = nvt_read_regs(nvt_event_base | NVT_MAP_FWINFO,
  	    NVT_MAP_FWINFO, fw, sizeof(fw));
