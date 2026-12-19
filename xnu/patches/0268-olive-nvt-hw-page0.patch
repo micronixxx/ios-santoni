@@ -10,14 +10,12 @@ write, like the downstream SPI reset helpers.
 diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
 --- a/bsd/dev/olive_nvt_touch.c
 +++ b/bsd/dev/olive_nvt_touch.c
-@@ -223,7 +223,7 @@
+@@ -223,6 +223,8 @@
  nvt_write_hw_reg0(uint8_t val)
  {
  	uint8_t cmd[2] = { 0x00u, val };
--	return nvt_write_cmd(cmd, sizeof(cmd));
 +	if (nvt_set_page(0) != 0)
-		return -1;
-	return nvt_write_cmd(cmd, sizeof(cmd));
++		return -1;
+ 	return nvt_write_cmd(cmd, sizeof(cmd));
  }
  
- /* Stage 2: poll the event buffer (downstream nt36xxx POINT_DATA_LEN=65,
