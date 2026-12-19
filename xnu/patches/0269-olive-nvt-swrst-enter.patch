@@ -1,0 +1,110 @@
+Subject: [PATCH 0269] olive: try SPI SWRST_N8 (0x3F0FE) reset commands to enter FW mode
+
+Trim reads fine in bootloader mode, but after the I2C-style HW-reg
+bootloader reset (reg0=0x69 at page 0) FW-mode registers (reset
+state at EVENT+0x60, FW info) read 0xFF indefinitely: in SPI mode
+there is no separate HW I2C address. The downstream SPI driver
+uses SWRST_N8_ADDR (0x3F0FE, from DT novatek,swrst-n8-addr) for
+software resets. Try, in order, logging the reset-state result of
+each: write 0xA5 to 0x3F0FE, write 0x69 to 0x3F0FE, HW reg0=0x69,
+HW reg0=0xA5; stop at the first that reaches reset-complete
+0xA0..0xAF, then read FW info with retries.
+diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
+--- a/bsd/dev/olive_nvt_touch.c
++++ b/bsd/dev/olive_nvt_touch.c
+@@ -369,14 +369,13 @@
+ 	nvt_wr(nvt_rst, 4, (1u << 1));
+ 	delay(150000);
+ 
+-	/* Downstream late_probe sequence: bootloader reset (0x69), sw reset
+-	 * idle (0xA5), chip-ver-trim read, bootloader reset again. Without the
+-	 * software resets the chip stays in bootloader mode and EVENT_BUF
+-	 * reads return 0x00/0xFF garbage. */
+-	nvt_write_hw_reg0(0x69);
+-	delay(35000);
+-	nvt_write_hw_reg0(0xA5);
+-	delay(15000);
++	/* FW-mode entry, SPI variant: the I2C driver's HW-address writes
++	 * (reg0=0x69/0xA5) have no SPI equivalent; the SPI driver uses
++	 * SWRST_N8_ADDR (0x3F0FE from DT) for software resets. Try each
++	 * candidate in order and poll EVENT_MAP_RESET_COMPLETE (0xA0..0xAF
++	 * = FW running) after each; log which one enters FW mode.
++	 * Trim read first as sanity (works in bootloader mode). */
++	uint8_t state = 0;
+ 	{
+ 		uint8_t trim[6] = { 0 };
+ 		int rc_trim = nvt_read_regs(NVT_CHIP_VER_TRIM_ADDR,
+@@ -384,32 +383,49 @@
+ 		printf("OLIVE NVT: trim rc=%d %02x %02x %02x %02x %02x %02x\n", rc_trim,
+ 		    trim[0], trim[1], trim[2], trim[3], trim[4], trim[5]);
+ 	}
+-	nvt_write_hw_reg0(0x69);
+-	delay(35000);
+-
+-	/* poll reset-complete state */
+-	uint8_t state = 0;
+-	for (int i = 0; i < 500; i++) {
+-		uint8_t b[5] = { 0 };
+-		if (nvt_read_regs(NVT_EVENT_BUF | NVT_MAP_RESET, NVT_MAP_RESET, b, 5) == 0)
+-			state = b[0];
+-		if (state >= NVT_RST_REK && state <= NVT_RST_MAX)
+-			break;
+-		if ((i % 50) == 49)
+-			printf("OLIVE NVT: rst poll i=%d state=0x%02x\n", i + 1, state);
+-		delay(10000);
+-	}
+-
++	{
++		static const struct { const char *name; int mode; uint8_t val; } tries[] = {
++			{ "swrst-A5", 0, 0xA5u },
++			{ "swrst-69", 0, 0x69u },
++			{ "hw0-69", 1, 0x69u },
++			{ "hw0-A5", 1, 0xA5u },
++		};
++		for (int t = 0; t < 4; t++) {
++			if (state >= NVT_RST_REK && state <= NVT_RST_MAX)
++				break;
++			if (tries[t].mode == 0) {
++				uint8_t cmd[2] = { 0xFEu, tries[t].val };
++				if (nvt_set_page(0x3F0FEu) == 0)
++					nvt_write_cmd(cmd, sizeof(cmd));
++			} else {
++				nvt_write_hw_reg0(tries[t].val);
++			}
++			delay(35000);
++			for (int i = 0; i < 100; i++) {
++				uint8_t rb[5] = { 0 };
++				if (nvt_read_regs(NVT_EVENT_BUF | NVT_MAP_RESET,
++				    NVT_MAP_RESET, rb, sizeof(rb)) == 0)
++					state = rb[0];
++				if (state >= NVT_RST_REK && state <= NVT_RST_MAX)
++					break;
++				delay(10000);
++			}
++			printf("OLIVE NVT: fw-enter try %s -> rst=0x%02x\n",
++			    tries[t].name, state);
++		}
++	}
+ 	uint8_t fw[16] = { 0 };
+-	int rc_fw = nvt_read_regs(NVT_EVENT_BUF | NVT_MAP_FWINFO, NVT_MAP_FWINFO, fw, 16);
++	int rc_fw = nvt_read_regs(NVT_EVENT_BUF | NVT_MAP_FWINFO,
++	    NVT_MAP_FWINFO, fw, sizeof(fw));
+ 	for (int attempt = 0; attempt < 10; attempt++) {
+-		if (rc_fw == 0 && (fw[0] + fw[1] == 0xFF) && fw[2] > 0 && fw[3] > 0)
+-			break;
+-		printf("OLIVE NVT: fwinfo attempt %d rc=%d fw=%02x %02x x=%u y=%u\n",
+-		    attempt + 1, rc_fw, fw[0], fw[1], fw[2], fw[3]);
+-		delay(200000);
+-		rc_fw = nvt_read_regs(NVT_EVENT_BUF | NVT_MAP_FWINFO, NVT_MAP_FWINFO, fw, 16);
+-	}
++			if (rc_fw == 0 && (fw[0] + fw[1] == 0xFF) && fw[2] > 0 && fw[3] > 0)
++				break;
++			printf("OLIVE NVT: fwinfo attempt %d rc=%d fw=%02x %02x x=%u y=%u\n",
++			    attempt + 1, rc_fw, fw[0], fw[1], fw[2], fw[3]);
++			delay(200000);
++			rc_fw = nvt_read_regs(NVT_EVENT_BUF | NVT_MAP_FWINFO,
++			    NVT_MAP_FWINFO, fw, sizeof(fw));
++		}
+ 	uint8_t pidb[2] = { 0 };
+ 	int rc_pid = nvt_read_regs(NVT_EVENT_BUF | NVT_MAP_PROJECTID, NVT_MAP_PROJECTID, pidb, 2);
+ 	unsigned pid = ((unsigned)pidb[1] << 8) | pidb[0];
