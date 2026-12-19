@@ -1,0 +1,102 @@
+Subject: [PATCH 0270] olive: staged FW-entry diagnosis (HW-reset only first)
+
+All single SW-reset candidates left the chip in bootloader mode
+(reset-state/FW-info reads 0xFF). Android SPI probe timing (trim
+result ~18 ms after parse_dt, no 35 ms bootloader-reset sleeps)
+suggests the SPI driver does not use the I2C reset sequence at
+all: the chip likely auto-boots its FW after the HW reset pulse,
+and SW writes may hold it in bootloader. Stage the diagnosis in
+one boot: (A) HW reset only, poll reset-state 3 s; (B) SWRST_N8
+0x3F0FE sequence 0xA5 -> 0x69; (C) HW reg0 sequence 0x69 -> 0xA5;
+log which stage reaches reset-complete 0xA0..0xAF.
+diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
+--- a/bsd/dev/olive_nvt_touch.c
++++ b/bsd/dev/olive_nvt_touch.c
+@@ -369,12 +369,15 @@
+ 	nvt_wr(nvt_rst, 4, (1u << 1));
+ 	delay(150000);
+ 
+-	/* FW-mode entry, SPI variant: the I2C driver's HW-address writes
+-	 * (reg0=0x69/0xA5) have no SPI equivalent; the SPI driver uses
+-	 * SWRST_N8_ADDR (0x3F0FE from DT) for software resets. Try each
+-	 * candidate in order and poll EVENT_MAP_RESET_COMPLETE (0xA0..0xAF
+-	 * = FW running) after each; log which one enters FW mode.
+-	 * Trim read first as sanity (works in bootloader mode). */
++	/* FW-mode entry, staged diagnosis (one boot):
++	 * A: HW reset only, no SW commands -- the chip may auto-boot its
++	 *    FW from internal flash (Android SPI probe reaches trim in
++	 *    ~18 ms with no 35 ms bootloader-reset sleeps, so the I2C
++	 *    sequence likely does not apply to SPI at all).
++	 * B: SWRST_N8 sequence A5 -> 69 at 0x3F0FE (DT swrst-n8-addr).
++	 * C: HW reg0 sequence 69 -> A5 at page 0 (I2C-style commands).
++	 * Poll EVENT_MAP_RESET_COMPLETE (0xA0..0xAF = FW running) at each
++	 * stage and log which stage enters FW mode. */
+ 	uint8_t state = 0;
+ 	{
+ 		uint8_t trim[6] = { 0 };
+@@ -383,36 +386,37 @@
+ 		printf("OLIVE NVT: trim rc=%d %02x %02x %02x %02x %02x %02x\n", rc_trim,
+ 		    trim[0], trim[1], trim[2], trim[3], trim[4], trim[5]);
+ 	}
+-	{
+-		static const struct { const char *name; int mode; uint8_t val; } tries[] = {
+-			{ "swrst-A5", 0, 0xA5u },
+-			{ "swrst-69", 0, 0x69u },
+-			{ "hw0-69", 1, 0x69u },
+-			{ "hw0-A5", 1, 0xA5u },
+-		};
+-		for (int t = 0; t < 4; t++) {
++	for (int stage = 0; stage < 3; stage++) {
++		if (state >= NVT_RST_REK && state <= NVT_RST_MAX)
++			break;
++		if (stage == 1) {
++			uint8_t cmd[2] = { 0xFEu, 0xA5u };
++			if (nvt_set_page(0x3F0FEu) == 0)
++				nvt_write_cmd(cmd, sizeof(cmd));
++			delay(35000);
++			cmd[1] = 0x69u;
++			if (nvt_set_page(0x3F0FEu) == 0)
++				nvt_write_cmd(cmd, sizeof(cmd));
++			delay(35000);
++		} else if (stage == 2) {
++			nvt_write_hw_reg0(0x69);
++			delay(35000);
++			nvt_write_hw_reg0(0xA5);
++			delay(35000);
++		}
++		for (int i = 0; i < 300; i++) {
++			uint8_t rb[5] = { 0 };
++			if (nvt_read_regs(NVT_EVENT_BUF | NVT_MAP_RESET,
++			    NVT_MAP_RESET, rb, sizeof(rb)) == 0)
++				state = rb[0];
+ 			if (state >= NVT_RST_REK && state <= NVT_RST_MAX)
+ 				break;
+-			if (tries[t].mode == 0) {
+-				uint8_t cmd[2] = { 0xFEu, tries[t].val };
+-				if (nvt_set_page(0x3F0FEu) == 0)
+-					nvt_write_cmd(cmd, sizeof(cmd));
+-			} else {
+-				nvt_write_hw_reg0(tries[t].val);
+-			}
+-			delay(35000);
+-			for (int i = 0; i < 100; i++) {
+-				uint8_t rb[5] = { 0 };
+-				if (nvt_read_regs(NVT_EVENT_BUF | NVT_MAP_RESET,
+-				    NVT_MAP_RESET, rb, sizeof(rb)) == 0)
+-					state = rb[0];
+-				if (state >= NVT_RST_REK && state <= NVT_RST_MAX)
+-					break;
+-				delay(10000);
+-			}
+-			printf("OLIVE NVT: fw-enter try %s -> rst=0x%02x\n",
+-			    tries[t].name, state);
+-		}
++			if ((i % 50) == 49)
++				printf("OLIVE NVT: stage %d poll i=%d rst=0x%02x\n",
++				    stage, i + 1, state);
++			delay(10000);
++		}
++		printf("OLIVE NVT: fw-enter stage %d -> rst=0x%02x\n", stage, state);
+ 	}
+ 	uint8_t fw[16] = { 0 };
+ 	int rc_fw = nvt_read_regs(NVT_EVENT_BUF | NVT_MAP_FWINFO,
