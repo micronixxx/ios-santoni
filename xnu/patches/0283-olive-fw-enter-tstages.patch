@@ -1,0 +1,71 @@
+Subject: [PATCH 0283] olive: T-stage FW-entry variants + early SCALE samples
+
+CRC engine never runs (flags/result zero) after simple and
+HW-CRC downloads, and no boot-ready variant enters FW mode.
+Try in one boot: T1 CRC_EN bit7 toggle (it read back already
+set) with DMA_CRC_EN dump; T2 BOOT_RDY pulse + POR_CD; T3
+sw-reset (0x55) + BOOT_RDY high. Poll CRC flags and reset-state
+after each. Also sample scaling presents 3..10 (lock-transition
+frames; only ~6 presents happen in the first minutes).
+diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
+--- a/bsd/dev/olive_nvt_touch.c
++++ b/bsd/dev/olive_nvt_touch.c
+@@ -713,6 +713,46 @@
+ 	}
+ 	}
+ 	nvt_dump_bld_crc("after-stages");
++	/* T-stages: final FW-entry variants with register dumps. */
++	for (int tstage = 1; tstage <= 3; tstage++) {
++		uint8_t fl = 0, en = 0, rst = 0xFF;
++		if (state >= NVT_RST_REK && state <= NVT_RST_MAX)
++			break;
++		if (tstage == 1) {
++			uint8_t v = 0;
++			nvt_read_regs(0x3F30Eu, (uint8_t)(0x3F30Eu & 0x7Fu), &v, 1);
++			nvt_write_addr(0x3F30Eu, (uint8_t)(v & 0x7Fu));
++			delay(10000);
++			nvt_write_addr(0x3F30Eu, (uint8_t)(v | 0x80u));
++			nvt_read_regs(0x3F132u, (uint8_t)(0x3F132u & 0x7Fu), &en, 1);
++			printf("OLIVE NVT: T1 crcen was=%02x dma_crc_en=%02x\n", v, en);
++		} else if (tstage == 2) {
++			nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);
++			delay(5000);
++			nvt_write_addr(NVT_BOOT_RDY_ADDR, 0);
++			nvt_write_addr(NVT_POR_CD_ADDR, 0xA0);
++		} else {
++			nvt_write_addr(0x3F0FEu, 0x55);
++			delay(20000);
++			nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);
++		}
++		for (int p = 0; p < 150; p++) {
++			uint8_t fb[1] = { 0 };
++			uint8_t rb[5] = { 0 };
++			if (nvt_read_regs(0x3F133u, (uint8_t)(0x3F133u & 0x7Fu), fb,
++			    sizeof(fb)) == 0)
++				fl = fb[0];
++			if (nvt_read_regs(nvt_event_base | NVT_MAP_RESET,
++			    NVT_MAP_RESET, rb, sizeof(rb)) == 0)
++				rst = rb[0];
++			if ((fl & 0x04u) || (rst >= NVT_RST_REK && rst <= NVT_RST_MAX))
++				break;
++			delay(10000);
++		}
++		state = rst;
++		printf("OLIVE NVT: fw-enter T%d -> flags=%02x rst=0x%02x\n",
++		    tstage, fl, rst);
++	}
+ 	for (int i = 0; i < 300; i++) {
+ 		uint8_t rb[5] = { 0 };
+ 		if (nvt_read_regs(nvt_event_base | NVT_MAP_RESET,
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1290,7 +1290,7 @@
+ 			}
+ 				static unsigned olive_scale_total;
+ 				olive_scale_total++;
+-				if (olive_scale_total == 20 || olive_scale_total == 50 ||
++				if (olive_scale_total >= 3 && olive_scale_total <= 10) {
+ 				    olive_scale_total == 100 || olive_scale_total == 200 ||
+ 				    olive_scale_total == 500 || olive_scale_total == 1000) {
+ 					const uint8_t *sp0 = (const uint8_t *)(src + s->offset);
