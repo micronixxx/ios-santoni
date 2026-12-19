@@ -1,0 +1,65 @@
+Subject: [PATCH 0260] olive: scaling diagnostics + fall through to crop path on validation failure
+
+0260 (diagnostic): log scaling-branch entry/validation/sample pixels
+for the first presents (black screen in non-native mode), and fall
+through to the original offset-crop copy path when scaling
+validation fails instead of skipping the layer entirely (the v2
+scaling block released and continued even when its inner validation
+failed, drawing nothing).
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1223,6 +1223,16 @@
+ 		}
+ #if defined(SANTONI)
+ 		if ((fLogicalW != fWidth || fLogicalH != fHeight) && src != 0 && bpe == 4) {
++			static int olive_scale_diag;
++			if (olive_scale_diag < 8) {
++				olive_scale_diag++;
++				IOLog("OLIVE SCALE enter n=%d surf %ux%u fmt %#x bpr %u src %#llx bpe %u elem %ux%u off %llu len %llu a %d,%d b %d,%d %dx%d logical %ux%u panel %ux%u fRowBytes %u\n",
++				    olive_scale_diag, s->width, s->height, s->pixelFormat, s->bytesPerRow,
++				    (unsigned long long)src, bpe, s->elementWidth, s->elementHeight,
++				    (unsigned long long)s->offset,
++				    s->memory ? (unsigned long long)s->memory->getLength() : 0ULL,
++				    sx, sy, dx, dy, w, h, fLogicalW, fLogicalH, fWidth, fHeight, fRowBytes);
++			}
+ 			/* Scale logical layer to panel size (port of ios-pine 0121).
+ 			 * dst is always the 32bpp composed buffer here (flip back
+ 			 * buffer or fPixels, stride fRowBytes): blitPanel() converts
+@@ -1235,6 +1245,14 @@
+ 			}
+ 			uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
+ 			    (uint64_t)(sx + w) * 4;
++			static int olive_scale_diag2;
++			if (olive_scale_diag2 < 8) {
++				olive_scale_diag2++;
++				IOLog("OLIVE SCALE valid n=%d last=%llu len=%llu w=%d h=%d elem=%ux%u mem=%p\n", olive_scale_diag2,
++				    (unsigned long long)last,
++				    s->memory ? (unsigned long long)s->memory->getLength() : 0ULL, w, h,
++				    s->elementWidth, s->elementHeight, (void *)s->memory);
++			}
+ 			if (w > 0 && h > 0 && s->elementWidth == 1 && s->elementHeight == 1 &&
+ 			    s->memory != NULL && last <= s->memory->getLength()) {
+ 				bool is_10bit = (s->pixelFormat == 0x77333072u || s->pixelFormat == 0x4c313052u ||
+@@ -1270,8 +1288,20 @@
+ 					}
+ 				}
+ 			}
++				static int olive_scale_sample;
++				if (olive_scale_sample < 8) {
++					olive_scale_sample++;
++					const uint8_t *sp0 = (const uint8_t *)(src + s->offset);
++					uint8_t *dp0 = dst + (uint64_t)(fHeight / 2) * fRowBytes + (uint64_t)(fWidth / 2) * 4;
++					IOLog("OLIVE SCALE sample n=%d src=%02x%02x%02x%02x dstmid=%02x%02x%02x%02x dst=%#llx fPixels=%#llx\n",
++					    olive_scale_sample, sp0[0], sp0[1], sp0[2], sp0[3], dp0[0], dp0[1], dp0[2], dp0[3],
++					    (unsigned long long)(uintptr_t)dst, (unsigned long long)(uintptr_t)fPixels);
++				}
++			if (w > 0 && h > 0 && s->elementWidth == 1 && s->elementHeight == 1 &&
++			    s->memory != NULL && last <= s->memory->getLength()) {
+ 			s->release();
+-			continue;
++				continue;
++			}
+ 		}
+ #endif
+ 		/* Logical (presented) display coordinates -> panel coordinates. */
