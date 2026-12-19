@@ -53,7 +53,7 @@ diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
  	unsigned total = n + 2;
  	if (total > sizeof(tx))
  		return -2;
-@@ -209,6 +213,86 @@
+@@ -209,6 +213,84 @@
  	return 0;
  }
  
@@ -62,14 +62,12 @@ diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
 + * type 1 = down-enter, 2 = moving; missing slot = finger up. Coordinates
 + * are scaled from chip abs-max to the 720x1520 panel. */
 +static void
-+olive_nvt_thread(void *param, wait_result_t wr)
++olive_nvt_thread(__unused void *param, __unused wait_result_t wr)
 +{
 +	bool down[10] = { false };
 +	int lastx[10] = { 0 }, lasty[10] = { 0 };
 +	unsigned logged = 0, errors = 0;
 +
-+	__unused(param);
-+	__unused(wr);
 +	printf("OLIVE NVT: poll thread start abs=%ux%u\n", nvt_absx, nvt_absy);
 +	for (;;) {
 +		uint8_t pd[65];
@@ -140,7 +138,7 @@ diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
  void
  olive_nvt_init(void)
  {
-@@ -286,4 +370,26 @@
+@@ -286,4 +368,26 @@
  	    "xnum=%u ynum=%u abs=%ux%u pid_rc=%d pid=0x%04x\n",
  	    state, rc_fw, fw[0], fw[1], (fw[0] + fw[1] == 0xFF) ? 1 : 0,
  	    fw[2], fw[3], absx, absy, rc_pid, pid);
