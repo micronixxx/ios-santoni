@@ -98,7 +98,7 @@ diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
  	return 0;
  }
  
-@@ -602,125 +600,6 @@
+@@ -602,124 +600,6 @@
  	{
  		int rc_dl = nvt_download_firmware();
  		printf("OLIVE NVT: fw download rc=%d\n", rc_dl);
@@ -220,7 +220,6 @@ diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
 -		nvt_write_addr(NVT_EVENT_BUF | 0x50u, 0xAE);
 -		nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);
 -		printf("OLIVE NVT: fw-enter F1 (hw_crc) done\n");
--	}
+ 	}
  	for (int i = 0; i < 300; i++) {
  		uint8_t rb[5] = { 0 };
- 		if (nvt_read_regs(NVT_EVENT_BUF | NVT_MAP_RESET,
