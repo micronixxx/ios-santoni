@@ -5,29 +5,36 @@ character through sweet_early_putc (the kprintf path on SANTONI since
 0140) is also appended to the persistent RAM ring at 0x9ff00000
 ({sig,start,size,data}, 512 KiB), readable after warm reset via
 Android/recovery /sys/fs/pstore/console-ramoops-0. The ring is
-appended to across boots (sig preserved), like pine. The pointer
-starts identity-mapped (bootstrap TTBR0) and is remapped in
-sweet_early_relocate() when the bootstrap tables come down.
-Olive's ADT keeps the ramoops reserve clear of kernel RAM
-(phys_base 0xa0000000), so the ring survives kernel execution.
+appended to across boots (sig preserved), like pine. Olive's ADT
+keeps the ramoops reserve clear of kernel RAM (phys_base
+0xa0000000), so the ring survives kernel execution.
+
+Mapping must NOT happen in sweet_early_relocate(): that runs inside
+arm_vm_init before STARTUP_SUB_KMEM, so ml_io_map takes io_map's
+early pmap_map_bd path over a VA range with no PTEs yet and panics
+("pmap_map_bd"). The pointer therefore stays NULL until
+sweet_prb_map() is called from santoni_early_serial_init() during
+serial_init() -- after arm_vm_init/KMEM, the same context where
+ios-pine maps its prb in fbcon_probe().
 diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
 --- a/osfmk/arm64/sweet_early.c
 +++ b/osfmk/arm64/sweet_early.c
-@@ -169,6 +169,48 @@ sweet_early_clear_row(void)
+@@ -73,6 +73,62 @@
  #endif
  }
  
-+/* olive: ramoops mirror of the early console (port from ios-pine pe_serial).
++/* olive: ramoops mirror of the early console (port from ios-pine).
 + * Format: { u32 sig, u32 start, u32 size, u8 data[] }, 512 KiB ring at
-+ * the DTB reserved-memory ramoops region, appended across boots. */
++ * the DTB reserved-memory ramoops region, appended across boots.
++ * The pointer stays NULL until sweet_prb_map() runs from
++ * santoni_early_serial_init() (serial_init, after arm_vm_init/KMEM):
++ * mapping here (relocate) or from the first kprintf would take
++ * io_map's pre-KMEM pmap_map_bd path and panic with no PTE. */
 +struct sweet_prb {
 +	uint32_t sig, start, size;
 +	uint8_t data[];
 +};
 +extern unsigned long ml_io_map(unsigned long phys_addr, unsigned long size);
-+/* NULL until sweet_early_relocate() maps the ring: the bootstrap TTBR0
-+ * identity map does not cover 0x9ff00000, so touching it from the first
-+ * kprintf would fault before anything is drawn. */
 +static volatile struct sweet_prb *sweet_prb;
 +
 +static void
@@ -59,11 +66,23 @@ diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
 +	}
 +}
 +
++void
++sweet_prb_map(void)
++{
++#if defined(SANTONI)
++	if (sweet_prb == NULL) {
++		unsigned long va = ml_io_map(0x9ff00000ULL, 0x80000ULL);
++		if (va != 0) {
++			sweet_prb = (volatile struct sweet_prb *)(uintptr_t)va;
++		}
++	}
++#endif
++}
++
  void
  sweet_early_putc(char c)
  {
-@@ -182,7 +219,8 @@ sweet_early_putc(char c)
- 	if (!early_started) {
+@@ -83,6 +139,7 @@
  		early_started = 1;
  		sweet_early_clear_row();
  	}
@@ -71,16 +90,15 @@ diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
  	if (c == '\r') {
  		early_col = 0;
  		return;
-@@ -310,6 +348,12 @@ sweet_early_relocate(uint64_t base)
- 	sweet_early_mark(8, "leaving bootstrap TTBR0");
- #if defined(SANTONI)
- 	early_fb = (volatile uint8_t *)(uintptr_t)(base + 0x1000);
-+	{
-+		unsigned long va = ml_io_map(0x9ff00000ULL, 0x80000ULL);
-+		if (va != 0) {
-+			sweet_prb = (volatile struct sweet_prb *)(uintptr_t)va;
-+		}
-+	}
- #else
- 	early_fb = (volatile uint32_t *)(uintptr_t)base;
- #endif
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -820,6 +820,8 @@
+ 	extern bool disable_serial_output;
+ 	disable_kprintf_output = false;
+ 	disable_serial_output = false;
++	extern void sweet_prb_map(void);
++	sweet_prb_map();
+ }
+ 
+ static unsigned int
