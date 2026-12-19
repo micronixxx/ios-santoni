@@ -1,0 +1,549 @@
+Subject: [PATCH 0287] olive: correct NT36672A map + hw_crc=1 FW boot flow (from xiaomi sdm439 driver)
+
+The Xiaomi sdm439 downstream NT36525B driver's trim table maps our
+trim id 0b 00 00 25 65 03 (read at 0x3F004) to NT36672A_memory_map
+with hw_crc=1, not the NT36525 map used so far:
+  EVENT_BUF_ADDR = 0x21C00 (was 0x11A00)
+  BOOT_RDY_ADDR  = 0x3F10D (was 0x1F141)
+  hw_crc=1 -> no POR_CD, BOOT_RDY left high
+  fw crc enable = EVENT_BUF|0x60=0 + EVENT_BUF|0x50=0xAE at 0x21C00
+  reset-state poll = EVENT_BUF|0x60 at 0x21C00
+
+Earlier runs wrote BOOT_RDY to the wrong register and cleared reset
+status / sent HOST_CMD 0xAE to the wrong event base, so the CRC
+engine never started and reset-state was polled at a dead address
+(0xFE/0xFF forever). Port the exact downstream hw_crc firmware
+download flow (with its 3 retries), remove the T/U/V/N0 register
+pokes, keep the bootloader-owned TP_RST untouched (HW_RST=0 in the
+stock driver), and scale touch coordinates to the 1080x2400 space
+SweetHIDTouch normalizes against.
+
+diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
+--- a/bsd/dev/olive_nvt_touch.c
++++ b/bsd/dev/olive_nvt_touch.c
+@@ -1,12 +1,12 @@
+ /*
+  * olive (Redmi 8, SDM439) Novatek NVT36525B touch probe over BLSP1 QUP3 SPI.
+  * Stage 1 bring-up: QUP SPI init, reset pulse, FW-info/PID reads.
+- * Stage 2: poll thread reads the event buffer at 0x11A00 (65 bytes,
++ * Stage 2: poll thread reads the event buffer at 0x21C00 (65 bytes,
+  * downstream nt36xxx point format) and reports panel coordinates
+  * via sweet_hid_touch(). Gated by olivetouch=1 + sane FW info.
+  * Protocol from downstream nt36xxx.c (Xiaomi SDM439): set_page via
+  * 0xFF + addr>>15, addr>>7; reads return data at RX byte 2; event buffer
+- * at 0x11A00 (NT36525 map). QUP SPI programming follows mainline spi-qup
++ * at 0x21C00 (NT36672A map; trim 0b 00 00 25 65 03 = hw_crc 1). QUP SPI programming follows mainline spi-qup
+  * FIFO mode; pin/clock handling follows ios-pine's QUP3 I2C touch code.
+  */
+ #include <sys/param.h>
+@@ -64,7 +64,7 @@
+ #define SPI_IO_NO_TRI     (1u << 0)
+ #define SPI_IO_CS_SELECT(x) (((x) & 3u) << 2)
+ 
+-#define NVT_EVENT_BUF     0x11A00u
++#define NVT_EVENT_BUF     0x21C00u
+ #define NVT_MAP_RESET     0x60u
+ #define NVT_MAP_FWINFO    0x78u
+ #define NVT_MAP_PROJECTID 0x9Au
+@@ -76,7 +76,7 @@
+ static vm_offset_t nvt_qup, nvt_rst;
+ static bool nvt_started;
+ static unsigned nvt_absx, nvt_absy;
+-static uint32_t nvt_event_base = 0x11A00u; /* NT36525 EVENT_BUF; F-stages may switch to NT36672A 0x21C00 */
++static uint32_t nvt_event_base = 0x21C00u; /* NT36672A map: trim 0b 00 00 25 65 03 -> hw_crc=1 */
+ 
+ static inline uint32_t nvt_rd(vm_offset_t b, uint32_t o)
+ {
+@@ -233,9 +233,11 @@
+ 
+ /* --- FW download (downstream nvt_spi_download_firmware, simple path) --- */
+ #define NVT_ENG_RST_ADDR	0x7FFF80u
+-#define NVT_BOOT_RDY_ADDR	0x1F141u
+-#define NVT_POR_CD_ADDR		0x1F61Cu
++#define NVT_SWRST_N8_ADDR	0x3F0FEu
++#define NVT_BOOT_RDY_ADDR	0x3F10Du
+ #define NVT_RD_FAST_ADDR	0x3F310u
++#define NVT_EVENT_RESET		0x60u
++#define NVT_EVENT_HOST_CMD	0x50u
+ 
+ static int
+ nvt_write_addr(uint32_t addr, uint8_t data)
+@@ -354,35 +356,7 @@
+ 	uint32_t end, info_sec_num = 0, ovly_sec_num = 0, partitions, list;
+ 	uint32_t dlm_bin = 0;
+ 
+-	/* HW-CRC download flow (moto nvt_spi_download_firmware_hw_crc):
+-	 * eng reset (TP_RST low) -> bootloader reset -> set_bld_hw_crc
+-	 * banks -> write segments -> bld_crc_enable -> fw_crc_enable ->
+-	 * BOOT_RDY left high (no POR_CD in this flow). */
+-	if (nvt_write_addr(0x3F0FEu, 0x69) != 0)
+-		printf("OLIVE NVT: bootloader reset write failed\n");
+-	delay(5000);
+-	nvt_write_addr(NVT_RD_FAST_ADDR, 0x00);
+-	nvt_set_bld_crc_bank(0x3F128u, nvt_fw_word(fwdata, 4),
+-	    0x3F118u, nvt_fw_word(fwdata, 8), 0x3F100u,
+-	    nvt_fw_word(fwdata, 0x18));
+-	nvt_set_bld_crc_bank(0x3F12Cu, nvt_fw_word(fwdata, 16),
+-	    0x3F130u, nvt_fw_word(fwdata, 20), 0x3F104u,
+-	    nvt_fw_word(fwdata, 0x1C));
+-	{
+-		uint8_t rb[5] = { 0 };
+-		uint8_t en = 0;
+-		nvt_read_regs(0x3F128u, (uint8_t)(0x3F128u & 0x7Fu), rb, 3);
+-		printf("OLIVE NVT: bank ILM des=%02x %02x %02x\n", rb[0], rb[1], rb[2]);
+-		nvt_read_regs(0x3F118u, (uint8_t)(0x3F118u & 0x7Fu), rb, 2);
+-		printf("OLIVE NVT: bank ILM len=%02x %02x\n", rb[0], rb[1]);
+-		nvt_read_regs(0x3F12Cu, (uint8_t)(0x3F12Cu & 0x7Fu), rb, 3);
+-		printf("OLIVE NVT: bank DLM des=%02x %02x %02x\n", rb[0], rb[1], rb[2]);
+-		nvt_read_regs(0x3F130u, (uint8_t)(0x3F130u & 0x7Fu), rb, 2);
+-		printf("OLIVE NVT: bank DLM len=%02x %02x\n", rb[0], rb[1]);
+-		nvt_read_regs(0x3F30Eu, (uint8_t)(0x3F30Eu & 0x7Fu), &en, 1);
+-		printf("OLIVE NVT: bank CRC_EN before enable=%02x\n", en);
+-	}
+-	/* parse bin header (downstream nvt_spi_bin_header_parser) */
++	/* Parse the Novatek bin header (xiaomi-sdm439 nvt_bin_header_parser). */
+ 	end = nvt_fw_word(fwdata, 0);
+ 	{
+ 		int cascade = (fwdata[0x20] & 0x02) >> 1;
+@@ -397,113 +371,127 @@
+ 	if ((fwdata[0x28] & 0x10) != 0)
+ 		ovly_sec_num = fwdata[0x28] & 0x0Fu;
+ 	partitions = 2 + info_sec_num + ovly_sec_num;
+-	printf("OLIVE NVT: fw download partitions=%u info=%u ovly=%u end=%#x\n",
++	printf("OLIVE NVT: fw header partitions=%u info=%u ovly=%u end=%#x\n",
+ 	    partitions, info_sec_num, ovly_sec_num, end);
+-	for (list = 0; list < partitions; list++) {
+-		uint32_t sram_addr, size, bin_addr;
+-		if (list < 2) {
+-			bin_addr = nvt_fw_word(fwdata, list * 12);
+-			sram_addr = nvt_fw_word(fwdata, 4 + list * 12);
+-			size = nvt_fw_word(fwdata, 8 + list * 12);
+-			if (list == 1)
+-				dlm_bin = bin_addr;
+-		} else if (list < 2 + info_sec_num) {
+-			uint32_t pos = 0x30 + 0x10 * (list - 2);
+-			sram_addr = nvt_fw_word(fwdata, pos);
+-			size = nvt_fw_word(fwdata, pos + 4);
+-			bin_addr = nvt_fw_word(fwdata, pos + 8);
+-		} else {
+-			uint32_t pos = dlm_bin + 0x10 * (list - 2 - info_sec_num);
+-			sram_addr = nvt_fw_word(fwdata, pos);
+-			size = nvt_fw_word(fwdata, pos + 4);
+-			bin_addr = nvt_fw_word(fwdata, pos + 8);
+-		}
+-		if (size == 0)
++
++	/* Exact downstream nvt_download_firmware_hw_crc() flow for
++	 * hw_crc=1 (trim 0b 00 00 25 65 03 -> NT36672A map):
++	 *   nvt_bootloader_reset()
++	 *   nvt_write_firmware()
++	 *   nvt_set_bld_hw_crc()   (ILM/DLM descriptor + length + golden)
++	 *   nvt_bld_crc_enable()   (BLD_CRC_EN bit7)
++	 *   nvt_fw_crc_enable()    (EVENT_BUF 0x60=0, 0x50=0xAE)
++	 *   nvt_boot_ready()       (BOOT_RDY 0x3F10D=1; no POR_CD)
++	 *   nvt_check_fw_reset_state(RESET_STATE_INIT)
++	 * Retried up to 3 times (vendor retry > 2). */
++	for (int attempt = 1; attempt <= 3; attempt++) {
++		uint8_t fl = 0, rst = 0;
++		uint32_t r_ilm = 0, r_dlm = 0;
++		int rc = 0;
++
++		/* nvt_bootloader_reset(): SWRST_N8 = 0x69, 5 ms */
++		nvt_write_addr(NVT_SWRST_N8_ADDR, 0x69);
++		delay(5000);
++		nvt_write_addr(NVT_RD_FAST_ADDR, 0x00);
++
++		for (list = 0; list < partitions; list++) {
++			uint32_t sram_addr, size, bin_addr;
++			if (list < 2) {
++				bin_addr = nvt_fw_word(fwdata, list * 12);
++				sram_addr = nvt_fw_word(fwdata, 4 + list * 12);
++				size = nvt_fw_word(fwdata, 8 + list * 12);
++				if (list == 1)
++					dlm_bin = bin_addr;
++			} else if (list < 2 + info_sec_num) {
++				uint32_t pos = 0x30 + 0x10 * (list - 2);
++				sram_addr = nvt_fw_word(fwdata, pos);
++				size = nvt_fw_word(fwdata, pos + 4);
++				bin_addr = nvt_fw_word(fwdata, pos + 8);
++			} else {
++				uint32_t pos = dlm_bin + 0x10 * (list - 2 - info_sec_num);
++				sram_addr = nvt_fw_word(fwdata, pos);
++				size = nvt_fw_word(fwdata, pos + 4);
++				bin_addr = nvt_fw_word(fwdata, pos + 8);
++			}
++			if (size == 0)
++				continue;
++			if (bin_addr + size >= fwsize) {
++				printf("OLIVE NVT: seg %u range bad bin=%#x size=%u\n",
++				    list, bin_addr, size);
++				rc = -3;
++				break;
++			}
++			if (attempt == 1 && list < 4)
++				printf("OLIVE NVT: seg %u sram=%#x size=%u bin=%#x\n",
++				    list, sram_addr, size, bin_addr);
++			if (nvt_write_sram(fwdata, sram_addr, size + 1, bin_addr) != 0) {
++				printf("OLIVE NVT: seg %u write failed\n", list);
++				rc = -4;
++				break;
++			}
++			if (attempt == 1 && (list == 0 || list == 1))
++				nvt_readback_check(fwdata, sram_addr, bin_addr,
++				    list == 0 ? "ILM" : "DLM");
++		}
++		if (rc) {
++			delay(10000);
+ 			continue;
+-		if (bin_addr + size >= fwsize) {
+-			printf("OLIVE NVT: segment %u range bad bin=%#x size=%u\n",
+-			    list, bin_addr, size);
+-			return -3;
+-		}
+-		printf("OLIVE NVT: seg %u sram=%#x size=%u bin=%#x\n",
+-		    list, sram_addr, size, bin_addr);
+-		if (nvt_write_sram(fwdata, sram_addr, size + 1, bin_addr) != 0) {
+-			printf("OLIVE NVT: segment %u write failed\n", list);
+-			return -4;
+-		}
+-		if (list == 0 || list == 1)
+-			nvt_readback_check(fwdata, sram_addr, bin_addr,
+-			    list == 0 ? "ILM" : "DLM");
+-	}
+-	/* bld_crc_enable: BLD_CRC_EN (0x3F30E) bit7 set */
+-	{
+-		uint8_t v = 0;
+-		nvt_read_regs(0x3F30Eu, (uint8_t)(0x3F30Eu & 0x7Fu), &v, 1);
+-		nvt_write_addr(0x3F30Eu, (uint8_t)(v | 0x80u));
+-	}
+-	/* fw_crc_enable: clear reset status + HOST_CMD 0xAE */
+-	nvt_write_addr(NVT_EVENT_BUF | NVT_MAP_RESET, 0x00);
+-	nvt_write_addr(NVT_EVENT_BUF | 0x50u, 0xAE);
+-	/* boot ready (HW-CRC flow: BOOT_RDY left high, no POR_CD) */
+-	nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);
+-	delay(5000);
+-	{
+-		uint8_t fl = 0;
+-		for (int t = 0; t < 200; t++) {
+-			uint8_t fb[1] = { 0 };
+-			if (nvt_read_regs(0x3F133u, (uint8_t)(0x3F133u & 0x7Fu), fb,
+-			    sizeof(fb)) == 0)
+-				fl = fb[0];
+-			if (fl & 0x04u)
++		}
++
++		/* nvt_set_bld_hw_crc() */
++		nvt_set_bld_crc_bank(0x3F128u, nvt_fw_word(fwdata, 4),
++		    0x3F118u, nvt_fw_word(fwdata, 8), 0x3F100u,
++		    nvt_fw_word(fwdata, 0x18));
++		nvt_set_bld_crc_bank(0x3F12Cu, nvt_fw_word(fwdata, 16),
++		    0x3F130u, nvt_fw_word(fwdata, 20), 0x3F104u,
++		    nvt_fw_word(fwdata, 0x1C));
++
++		/* nvt_bld_crc_enable(): BLD_CRC_EN (0x3F30E) bit7 */
++		{
++			uint8_t v = 0;
++			nvt_read_regs(0x3F30Eu, (uint8_t)(0x3F30Eu & 0x7Fu), &v, 1);
++			nvt_write_addr(0x3F30Eu, (uint8_t)(v | 0x80u));
++		}
++		/* nvt_fw_crc_enable(): clear reset status + HOST_CMD 0xAE */
++		nvt_write_addr(NVT_EVENT_BUF | NVT_EVENT_RESET, 0x00);
++		nvt_write_addr(NVT_EVENT_BUF | NVT_EVENT_HOST_CMD, 0xAE);
++
++		/* nvt_boot_ready(): hw_crc=1 writes only BOOT_RDY=1 */
++		nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);
++		delay(5000);
++
++		/* nvt_check_fw_reset_state(RESET_STATE_INIT=0xA0) */
++		for (int t = 0; t < 30; t++) {
++			uint8_t rb[5] = { 0 };
++			if (nvt_read_regs(NVT_EVENT_BUF | NVT_EVENT_RESET,
++			    NVT_EVENT_RESET, rb, sizeof(rb)) == 0)
++				rst = rb[0];
++			if (rst >= NVT_RST_REK && rst <= NVT_RST_MAX)
+ 				break;
+-			if ((t % 50) == 49)
+-				printf("OLIVE NVT: crc poll t=%d flags=%02x\n", t + 1, fl);
+ 			delay(10000);
+ 		}
+-		printf("OLIVE NVT: crc flags after boot_ready = %02x\n", fl);
+-	}
+-	return 0;
+-}
+-
+-static void
+-nvt_dump_bld_crc(const char *when)
+-{
+-	uint8_t b[5] = { 0 };
+-	uint32_t g_ilm = 0, r_ilm = 0, g_dlm = 0, r_dlm = 0;
+-	uint8_t flags = 0;
+-	if (nvt_read_regs(0x3F133u, (uint8_t)(0x3F133u & 0x7Fu), b, 1) == 0)
+-		flags = b[0];
+-	if (nvt_read_regs(0x3F100u, (uint8_t)(0x3F100u & 0x7Fu), b, 4) == 0)
+-		g_ilm = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+-		    ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+-	if (nvt_read_regs(0x3F120u, (uint8_t)(0x3F120u & 0x7Fu), b, 4) == 0)
+-		r_ilm = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+-		    ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+-	if (nvt_read_regs(0x3F104u, (uint8_t)(0x3F104u & 0x7Fu), b, 4) == 0)
+-		g_dlm = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+-		    ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+-	if (nvt_read_regs(0x3F124u, (uint8_t)(0x3F124u & 0x7Fu), b, 4) == 0)
+-		r_dlm = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+-		    ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+-	printf("OLIVE NVT: bldcrc %s flags=%02x G_ILM=%08x R_ILM=%08x G_DLM=%08x R_DLM=%08x want %08x %08x\n",
+-	    when, flags, g_ilm, r_ilm, g_dlm, r_dlm,
+-	    nvt_fw_word(olive_nvt_fw, 0x18), nvt_fw_word(olive_nvt_fw, 0x1C));
+-}
+-
+-static uint8_t
+-nvt_poll_reset_base(uint32_t base, int tries)
+-{
+-	uint8_t state = 0xFF;
+-	for (int i = 0; i < tries; i++) {
+-		uint8_t rb[5] = { 0 };
+-		if (nvt_read_regs(base | NVT_MAP_RESET, NVT_MAP_RESET, rb,
+-		    sizeof(rb)) == 0)
+-			state = rb[0];
+-		if (state >= NVT_RST_REK && state <= NVT_RST_MAX)
+-			break;
++		{
++			uint8_t rb[5] = { 0 };
++			if (nvt_read_regs(0x3F133u, (uint8_t)(0x3F133u & 0x7Fu),
++			    &fl, 1) != 0)
++				fl = 0;
++			if (nvt_read_regs(0x3F120u, (uint8_t)(0x3F120u & 0x7Fu),
++			    rb, 4) == 0)
++				r_ilm = (uint32_t)rb[0] | ((uint32_t)rb[1] << 8) |
++				    ((uint32_t)rb[2] << 16) | ((uint32_t)rb[3] << 24);
++			if (nvt_read_regs(0x3F124u, (uint8_t)(0x3F124u & 0x7Fu),
++			    rb, 4) == 0)
++				r_dlm = (uint32_t)rb[0] | ((uint32_t)rb[1] << 8) |
++				    ((uint32_t)rb[2] << 16) | ((uint32_t)rb[3] << 24);
++		}
++		printf("OLIVE NVT: hw-crc try %d rst=0x%02x flags=%02x R_ILM=%08x R_DLM=%08x want %08x %08x\n",
++		    attempt, rst, fl, r_ilm, r_dlm,
++		    nvt_fw_word(fwdata, 0x18), nvt_fw_word(fwdata, 0x1C));
++		if (rst >= NVT_RST_REK && rst <= NVT_RST_MAX)
++			return 0;
+ 		delay(10000);
+ 	}
+-	return state;
++	return -1;
+ }
+ 
+ /* Stage 2: poll the event buffer (downstream nt36xxx POINT_DATA_LEN=65,
+@@ -551,12 +539,14 @@
+ 			unsigned y = ((unsigned)pd[base + 2] << 4) | (pd[base + 3] & 0x0Fu);
+ 			if (x > nvt_absx || y > nvt_absy)
+ 				continue;
+-			int px = nvt_absx ? (int)(x * 719u / nvt_absx) : (int)x;
+-			int py = nvt_absy ? (int)(y * 1519u / nvt_absy) : (int)y;
+-			if (px > 719)
+-				px = 719;
+-			if (py > 1519)
+-				py = 1519;
++			int px = nvt_absx ? (int)((uint64_t)x * 1079u /
++			    (nvt_absx - 1u)) : (int)x;
++			int py = nvt_absy ? (int)((uint64_t)y * 2399u /
++			    (nvt_absy - 1u)) : (int)y;
++			if (px > 1079)
++				px = 1079;
++			if (py > 2399)
++				py = 2399;
+ 			seen[finger] = true;
+ 			bool was = down[finger];
+ 			if (!was || px != lastx[finger] || py != lasty[finger]) {
+@@ -640,163 +630,48 @@
+ 	nvt_wr(nvt_qup, SPI_CONFIG, 0);
+ 	nvt_wr(nvt_qup, SPI_IO_CONTROL, SPI_IO_NO_TRI);
+ 
+-	uint8_t state = 0;
+-	/* N0: no-reset probe -- ABL may already have booted the chip FW
+-	 * (Android probe reaches input in ~18 ms with no download);
+-	 * our HW pulse may be destroying that state. Poll reset-state
+-	 * before touching RST at all. */
+-	/* V-stages: R_ILM dump at NT36525 addr 0x1BF00, POR_CD-first,
+-	 * sw-reset start, eng+boot-ready pulse. Poll flags+rst each. */
+-	{
+-		uint8_t rb[8] = { 0 };
+-		nvt_read_regs(0x1BF00u, (uint8_t)(0x1BF00u & 0x7Fu), rb, sizeof(rb));
+-		printf("OLIVE NVT: R_ILM@1BF00 = %02x %02x %02x %02x %02x %02x %02x %02x\n",
+-		    rb[0], rb[1], rb[2], rb[3], rb[4], rb[5], rb[6], rb[7]);
+-	}
+-	for (int vstage = 1; vstage <= 3; vstage++) {
+-		uint8_t fl = 0, rst = 0xFF;
+-		if (state >= NVT_RST_REK && state <= NVT_RST_MAX)
+-			break;
+-		if (vstage == 1) {
+-			nvt_write_addr(NVT_POR_CD_ADDR, 0xA0);
+-			delay(5000);
+-			nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);
+-		} else if (vstage == 2) {
+-			nvt_write_addr(0x3F0FEu, 0x55);
+-			delay(20000);
+-			nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);
+-		} else {
+-			nvt_wr(nvt_rst, 4, 0);
+-			delay(1000);
+-			nvt_write_addr(NVT_ENG_RST_ADDR, 0x5A);
+-			delay(1000);
+-			nvt_wr(nvt_rst, 4, (1u << 1));
+-			delay(10000);
+-			nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);
+-			delay(5000);
+-			nvt_write_addr(NVT_BOOT_RDY_ADDR, 0);
+-			nvt_write_addr(NVT_POR_CD_ADDR, 0xA0);
+-		}
+-		for (int p = 0; p < 150; p++) {
+-			uint8_t fb[1] = { 0 };
+-			uint8_t rb[5] = { 0 };
+-			if (nvt_read_regs(0x3F133u, (uint8_t)(0x3F133u & 0x7Fu), fb,
+-			    sizeof(fb)) == 0)
+-				fl = fb[0];
+-			if (nvt_read_regs(nvt_event_base | NVT_MAP_RESET,
+-			    NVT_MAP_RESET, rb, sizeof(rb)) == 0)
+-				rst = rb[0];
+-			if ((fl & 0x04u) || (rst >= NVT_RST_REK && rst <= NVT_RST_MAX))
+-				break;
+-			delay(10000);
+-		}
+-		state = rst;
+-		printf("OLIVE NVT: fw-enter V%d -> flags=%02x rst=0x%02x\n",
+-		    vstage, fl, rst);
+-	}
+-	for (int i = 0; i < 300; i++) {
+-		uint8_t rb[5] = { 0 };
+-		if (nvt_read_regs(NVT_EVENT_BUF | NVT_MAP_RESET,
+-		    NVT_MAP_RESET, rb, sizeof(rb)) == 0)
+-			state = rb[0];
+-		if (state >= NVT_RST_REK && state <= NVT_RST_MAX)
+-			break;
+-		if ((i % 50) == 49)
+-			printf("OLIVE NVT: noreset poll i=%d rst=0x%02x\n", i + 1, state);
+-		delay(10000);
+-	}
+-	printf("OLIVE NVT: noreset rst=0x%02x\n", state);
+-	if (state >= NVT_RST_REK && state <= NVT_RST_MAX)
+-		goto fw_ready;
+-	/* HW reset + eng reset while RST low (moto SPI probe order):
+-	 * RST low -> eng cmd (0x5A @ ENG_RST) -> RST high -> 20 ms. */
+-	nvt_wr(nvt_rst, 0, (1u << 9)); /* output enable */
+-	nvt_wr(nvt_rst, 4, 0);
+-	delay(1000);
++	/* Xiaomi sdm439 downstream driver sequence for NT36672A map
++	 * (trim 0b 00 00 25 65 03, hw_crc=1):
++	 * probe: nvt_eng_reset() with TP_RST high (NVT_TOUCH_SUPPORT_HW_RST=0,
++	 * bootloader owns gpio64 reset), 10 ms, chip-ver-trim read, then
++	 * hw-CRC firmware download. No BOOT_RDY pulse/POR_CD hacks. */
+ 	nvt_write_addr(NVT_ENG_RST_ADDR, 0x5A);
+ 	delay(1000);
+-	nvt_wr(nvt_rst, 4, (1u << 1));
+-	delay(20000);
+-
+-
+-	/* FW download: the olive NT36525B has no resident FW accessible in
+-	 * FW mode after HW reset (EVENT reads float 0xFF in bootloader
+-	 * mode); downstream SPI drivers download novatek_ts_fw.bin to chip
+-	 * SRAM at probe (nvt_spi_download_firmware, non-HW-CRC path for
+-	 * NT36525). Replicate: eng reset -> bootloader reset -> clear
+-	 * reset status -> write bin segments -> boot ready -> POR_CD. */
++	delay(10000);
+ 	{
+ 		uint8_t trim[6] = { 0 };
+-		int rc_trim = nvt_read_regs(NVT_CHIP_VER_TRIM_ADDR,
+-		    (uint8_t)(NVT_CHIP_VER_TRIM_ADDR & 0xFFu), trim, sizeof(trim));
+-		printf("OLIVE NVT: trim rc=%d %02x %02x %02x %02x %02x %02x\n", rc_trim,
+-		    trim[0], trim[1], trim[2], trim[3], trim[4], trim[5]);
++		bool trim_ok = false;
++		for (int i = 0; i < 5; i++) {
++			uint8_t t[6] = { 0 };
++			int rc;
++			nvt_write_addr(NVT_SWRST_N8_ADDR, 0x69);
++			delay(5000);
++			rc = nvt_read_regs(NVT_CHIP_VER_TRIM_ADDR,
++			    (uint8_t)(NVT_CHIP_VER_TRIM_ADDR & 0xFFu), t, sizeof(t));
++			memcpy(trim, t, sizeof(trim));
++			if (rc == 0 && t[0] == 0x0B && t[3] == 0x25 &&
++			    t[4] == 0x65 && t[5] == 0x03) {
++				trim_ok = true;
++				break;
++			}
++			printf("OLIVE NVT: trim try %d rc=%d %02x %02x %02x %02x %02x %02x\n",
++			    i + 1, rc, t[0], t[1], t[2], t[3], t[4], t[5]);
++			delay(10000);
++		}
++		printf("OLIVE NVT: trim %s %02x %02x %02x %02x %02x %02x map=NT36672A hw_crc=1\n",
++		    trim_ok ? "OK" : "BAD", trim[0], trim[1], trim[2],
++		    trim[3], trim[4], trim[5]);
+ 	}
+ 	{
+ 		int rc_dl = nvt_download_firmware();
+ 		printf("OLIVE NVT: fw download rc=%d\n", rc_dl);
+-	nvt_dump_bld_crc("after-download");
+-	/* U-stages (chip still in bootloader here; no eng reset):
+-	 * U1 DMA_CRC_EN (0x3F132) set + CRC_EN (0x3F30E) bit7 toggle;
+-	 * U2 BOOT_RDY pulse + POR_CD; U3 sw-reset-idle (0xAA) + BOOT_RDY.
+-	 * Poll CRC-done flag (0x3F133 bit2) and reset-state after each. */
+-	for (int ustage = 1; ustage <= 3; ustage++) {
+-		uint8_t fl = 0, rst = 0xFF;
+-		if (state >= NVT_RST_REK && state <= NVT_RST_MAX)
+-			break;
+-		if (ustage == 1) {
+-			uint8_t v = 0, en = 0;
+-			nvt_read_regs(0x3F132u, (uint8_t)(0x3F132u & 0x7Fu), &en, 1);
+-			nvt_write_addr(0x3F132u, (uint8_t)(en | 0x80u));
+-			nvt_read_regs(0x3F30Eu, (uint8_t)(0x3F30Eu & 0x7Fu), &v, 1);
+-			nvt_write_addr(0x3F30Eu, (uint8_t)(v & 0x7Fu));
+-			delay(10000);
+-			nvt_write_addr(0x3F30Eu, (uint8_t)(v | 0x80u));
+-			printf("OLIVE NVT: U1 dma_crc_en was=%02x crc_en was=%02x\n", en, v);
+-		} else if (ustage == 2) {
+-			nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);
+-			delay(5000);
+-			nvt_write_addr(NVT_BOOT_RDY_ADDR, 0);
+-			nvt_write_addr(NVT_POR_CD_ADDR, 0xA0);
+-		} else {
+-			nvt_write_addr(0x3F0FEu, 0xAA);
+-			delay(20000);
+-			nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);
+-		}
+-		for (int p = 0; p < 200; p++) {
+-			uint8_t fb[1] = { 0 };
+-			uint8_t rb[5] = { 0 };
+-			if (nvt_read_regs(0x3F133u, (uint8_t)(0x3F133u & 0x7Fu), fb,
+-			    sizeof(fb)) == 0)
+-				fl = fb[0];
+-			if (nvt_read_regs(nvt_event_base | NVT_MAP_RESET,
+-			    NVT_MAP_RESET, rb, sizeof(rb)) == 0)
+-				rst = rb[0];
+-			if ((fl & 0x04u) || (rst >= NVT_RST_REK && rst <= NVT_RST_MAX))
+-				break;
+-			delay(10000);
+-		}
+-		state = rst;
+-		printf("OLIVE NVT: fw-enter U%d -> flags=%02x rst=0x%02x\n",
+-		    ustage, fl, rst);
+-	}
++	}
++	uint8_t state = 0;
+ 	{
+-		uint8_t hb[4] = { 0 };
+-		nvt_read_regs(nvt_event_base | 0x51u, 0x51u, hb, sizeof(hb));
+-		printf("OLIVE NVT: handshaking @%#x = %02x %02x %02x %02x\n",
+-		    nvt_event_base, hb[0], hb[1], hb[2], hb[3]);
+-	}
+-	}
+-	for (int i = 0; i < 300; i++) {
+ 		uint8_t rb[5] = { 0 };
+ 		if (nvt_read_regs(nvt_event_base | NVT_MAP_RESET,
+ 		    NVT_MAP_RESET, rb, sizeof(rb)) == 0)
+ 			state = rb[0];
+-		if (state >= NVT_RST_REK && state <= NVT_RST_MAX)
+-			break;
+-		if ((i % 50) == 49)
+-			printf("OLIVE NVT: rst poll i=%d state=0x%02x\n", i + 1, state);
+-		delay(10000);
+ 	}
+ 	printf("OLIVE NVT: after download rst=0x%02x\n", state);
+ fw_ready:;
