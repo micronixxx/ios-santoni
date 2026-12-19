@@ -1,0 +1,60 @@
+Subject: [PATCH 0279] olive: dump BLD CRC registers after download/stages
+
+All FW-entry variants (simple, HW-CRC, dual-base stages) fail to
+reach FW mode (reset-state reads 0xFE, trim still readable after
+simple boot-ready). Dump the bootloader CRC state (flags at
+0x3F133, golden/result ILM/DLM checksums at 0x3F100/0x3F120/
+0x3F104/0x3F124 vs bin header CRCs) after download and after the
+entry stages to see whether the BLD CRC check passes or the chip
+never leaves bootloader for another reason.
+diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
+--- a/bsd/dev/olive_nvt_touch.c
++++ b/bsd/dev/olive_nvt_touch.c
+@@ -441,6 +441,31 @@
+ 	nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);
+ 	delay(5000);
+ 	return 0;
++}
++
++static void
++nvt_dump_bld_crc(const char *when)
++{
++	uint8_t b[5] = { 0 };
++	uint32_t g_ilm = 0, r_ilm = 0, g_dlm = 0, r_dlm = 0;
++	uint8_t flags = 0;
++	if (nvt_read_regs(0x3F133u, (uint8_t)(0x3F133u & 0x7Fu), b, 1) == 0)
++		flags = b[0];
++	if (nvt_read_regs(0x3F100u, (uint8_t)(0x3F100u & 0x7Fu), b, 4) == 0)
++		g_ilm = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
++		    ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
++	if (nvt_read_regs(0x3F120u, (uint8_t)(0x3F120u & 0x7Fu), b, 4) == 0)
++		r_ilm = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
++		    ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
++	if (nvt_read_regs(0x3F104u, (uint8_t)(0x3F104u & 0x7Fu), b, 4) == 0)
++		g_dlm = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
++		    ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
++	if (nvt_read_regs(0x3F124u, (uint8_t)(0x3F124u & 0x7Fu), b, 4) == 0)
++		r_dlm = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
++		    ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
++	printf("OLIVE NVT: bldcrc %s flags=%02x G_ILM=%08x R_ILM=%08x G_DLM=%08x R_DLM=%08x want %08x %08x\n",
++	    when, flags, g_ilm, r_ilm, g_dlm, r_dlm,
++	    nvt_fw_word(olive_nvt_fw, 0x18), nvt_fw_word(olive_nvt_fw, 0x1C));
+ }
+ 
+ static uint8_t
+@@ -617,6 +642,7 @@
+ 	{
+ 		int rc_dl = nvt_download_firmware();
+ 		printf("OLIVE NVT: fw download rc=%d\n", rc_dl);
++	nvt_dump_bld_crc("after-download");
+ 	/* Staged FW-entry variants (dual EVENT base): S1 BOOT_RDY alt
+ 	 * addr 0x3F10D (NT36672A) left high; S2 sw-reset 0x55 to SWRST_N8;
+ 	 * S3 eng cycle + BOOT_RDY 0x1F141 left high; S4 BOOT_RDY 0x1F141
+@@ -661,6 +687,7 @@
+ 		    stage, st0, st1, nvt_event_base);
+ 	}
+ 	}
++	nvt_dump_bld_crc("after-stages");
+ 	for (int i = 0; i < 300; i++) {
+ 		uint8_t rb[5] = { 0 };
+ 		if (nvt_read_regs(nvt_event_base | NVT_MAP_RESET,
