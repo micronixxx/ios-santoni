@@ -5,10 +5,13 @@ window. On olive that crops the status bar and clock off-screen
 (visible area is the middle slice of the iPhone X canvas) and yields
 the rdar:45025538 bar in native mode. Port ios-pine 0121's scaling
 blit: when logical size differs from panel size, scale each active
-layer into the panel-sized destination (32bpp back buffer when
-flipping, 24bpp panel otherwise; w30r unpack + pinefb_rgb order for
-the 24bpp destination). Direct present is skipped when scaling is
-needed. Native mode (logical == panel) keeps the exact prior path.
+layer into the panel-sized destination. The destination here is
+always the 32bpp composed buffer (flip back buffer or fPixels,
+stride fRowBytes); flipBack()/blitPanel() handle the rest, so the
+scaling writes BGRA32 (4 bytes/pixel) -- writing packed 24bpp into
+fPixels (the first cut of this patch) produced a black screen.
+Direct present is skipped when scaling is needed. Native mode
+(logical == panel) keeps the exact prior path.
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
@@ -21,13 +24,16 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  		if (!fConsolePaused) {
  			int quiet = 0;
  			fConsolePaused = true;
-@@ -1221,6 +1221,75 @@
+@@ -1221,6 +1221,59 @@
  		if (dx < 0 || dy < 0) {
  			dx = dy = 0;
  		}
 +#if defined(SANTONI)
 +		if ((fLogicalW != fWidth || fLogicalH != fHeight) && src != 0 && bpe == 4) {
-+			/* Scale logical layer to panel size (port of ios-pine 0121). */
++			/* Scale logical layer to panel size (port of ios-pine 0121).
++			 * dst is always the 32bpp composed buffer here (flip back
++			 * buffer or fPixels, stride fRowBytes): blitPanel() converts
++			 * BGRA32 -> panel BGR24, so write 4 bytes/pixel. */
 +			if (w > (int32_t)fLogicalW - dx) {
 +				w = (int32_t)fLogicalW - dx;
 +			}
@@ -38,14 +44,8 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +			    (uint64_t)(sx + w) * 4;
 +			if (w > 0 && h > 0 && s->elementWidth == 1 && s->elementHeight == 1 &&
 +			    s->memory != NULL && last <= s->memory->getLength()) {
-+				static int rgb_mode = -1;
-+				if (rgb_mode < 0) {
-+					rgb_mode = 0; /* 0:BGR 1:RGB 2:GRB 3:GBR 4:RBG 5:BRG */
-+					PE_parse_boot_argn("pinefb_rgb", &rgb_mode, sizeof(rgb_mode));
-+				}
 +				bool is_10bit = (s->pixelFormat == 0x77333072u || s->pixelFormat == 0x4c313052u ||
 +				    s->pixelFormat == 0x42303152u);
-+				bool dst32 = (fFlip[0] != NULL);
 +				int32_t px0 = (int32_t)((int64_t)dx * fWidth / fLogicalW);
 +				int32_t py0 = (int32_t)((int64_t)dy * fHeight / fLogicalH);
 +				int32_t px1 = (int32_t)((int64_t)(dx + w) * fWidth / fLogicalW);
@@ -57,8 +57,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +					if (ly < 0) ly = 0; else if (ly >= h) ly = h - 1;
 +					const uint8_t *srow = (const uint8_t *)(src + s->offset +
 +					    (uint64_t)(sy + ly) * s->bytesPerRow);
-+					uint8_t *dp = dst + (uint64_t)py * (dst32 ? (uint64_t)fWidth * 4 : fRowBytes) +
-+					    (uint64_t)px0 * (dst32 ? 4 : 3);
++					uint8_t *dp = dst + (uint64_t)py * fRowBytes + (uint64_t)px0 * 4;
 +					for (int32_t px = px0; px < px1; px++) {
 +						int32_t lx = (int32_t)((int64_t)px * fLogicalW / fWidth) - dx;
 +						if (lx < 0) lx = 0; else if (lx >= w) lx = w - 1;
@@ -73,20 +72,8 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +						} else {
 +							b = sp[0]; g = sp[1]; r = sp[2];
 +						}
-+						if (dst32) {
-+							dp[0] = b; dp[1] = g; dp[2] = r; dp[3] = 0xffu;
-+							dp += 4;
-+						} else {
-+							switch (rgb_mode) {
-+							case 1:  dp[0] = r; dp[1] = g; dp[2] = b; break;
-+							case 2:  dp[0] = g; dp[1] = r; dp[2] = b; break;
-+							case 3:  dp[0] = g; dp[1] = b; dp[2] = r; break;
-+							case 4:  dp[0] = b; dp[1] = r; dp[2] = g; break;
-+							case 5:  dp[0] = r; dp[1] = b; dp[2] = g; break;
-+							default: dp[0] = b; dp[1] = g; dp[2] = r; break;
-+							}
-+							dp += 3;
-+						}
++						dp[0] = b; dp[1] = g; dp[2] = r; dp[3] = 0xffu;
++						dp += 4;
 +					}
 +				}
 +			}
