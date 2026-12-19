@@ -1,0 +1,27 @@
+Subject: [PATCH 0263] olive: fix QUP3 SPI pin mux funcsel (blsp_spi3 = 1, not 3)
+
+nvt_gpio_mux wrote funcsel 3 (copied from ios-pine's QUP3 I2C pins,
+where blsp_i2c3 is index 3). On MSM8937/SDM439 TLMM the function
+list per pin is {gpio=0, blsp_spi3=1, blsp_uart3=2, blsp_i2c3=3}
+(pinctrl-msm8937 PINGROUP: msm_mux_gpio prepended), so funcsel 3
+disconnects GPIO8-11 from QUP3 entirely: every SPI transfer failed
+(fw_rc=-1, pid_rc=-1, rst=0x00). Write funcsel 1 with no-pull and
+8 mA drive (DT spi3_default bias-disable / 12 mA -> 8 mA), plus a
+dmb barrier like the santoni TLMM helpers.
+diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
+--- a/bsd/dev/olive_nvt_touch.c
++++ b/bsd/dev/olive_nvt_touch.c
+@@ -105,8 +105,11 @@
+ nvt_gpio_mux(unsigned pin)
+ {
+ 	vm_offset_t g = ml_io_map(NVT_TLMM_PA + (uint64_t)pin * 0x1000ULL, 0x1000);
+-	if (g)
+-		nvt_wr(g, 0, (3u << 2)); /* blsp_spi3 func=3 (pine I2C pattern) */
++		/* blsp_spi3 is funcsel 1 on MSM8937 TLMM (gpio=0, spi3=1,
++		 * uart3=2, i2c3=3 -- pine I2C pattern does not transfer);
++		 * pull bits 2 = no pull, drive bits 3 = 8 mA (DT spi3_default). */
++		nvt_wr(g, 0, (1u << 2) | 2u | (3u << 6));
++		__asm__ volatile("dmb ish" ::: "memory");
+ }
+ 
+ /* Full-duplex FIFO transfer on CS0, polled (mainline spi_qup_io_config). */
