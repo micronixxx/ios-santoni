@@ -1,0 +1,35 @@
+Subject: [PATCH 0281] olive: sample later scaling presents (20/50/100/200/500/1000)
+
+First-present samples (0260) are fade-from-black frames (source
+zeros are legitimate there). Sample source-center/corner and
+destination-center pixels at later present counts to tell whether
+lock-screen frames actually flow through the scaling blit.
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1288,14 +1288,19 @@
+ 					}
+ 				}
+ 			}
+-				static int olive_scale_sample;
+-				if (olive_scale_sample < 8) {
+-					olive_scale_sample++;
++				static unsigned olive_scale_total;
++				olive_scale_total++;
++				if (olive_scale_total == 20 || olive_scale_total == 50 ||
++				    olive_scale_total == 100 || olive_scale_total == 200 ||
++				    olive_scale_total == 500 || olive_scale_total == 1000) {
+ 					const uint8_t *sp0 = (const uint8_t *)(src + s->offset);
++					const uint8_t *spc = sp0 + (uint64_t)(sy + h / 2) * s->bytesPerRow +
++					    (uint64_t)(sx + w / 2) * 4;
+ 					uint8_t *dp0 = dst + (uint64_t)(fHeight / 2) * fRowBytes + (uint64_t)(fWidth / 2) * 4;
+-					IOLog("OLIVE SCALE sample n=%d src=%02x%02x%02x%02x dstmid=%02x%02x%02x%02x dst=%#llx fPixels=%#llx\n",
+-					    olive_scale_sample, sp0[0], sp0[1], sp0[2], sp0[3], dp0[0], dp0[1], dp0[2], dp0[3],
+-					    (unsigned long long)(uintptr_t)dst, (unsigned long long)(uintptr_t)fPixels);
++					IOLog("OLIVE SCALE late n=%u src=%02x%02x%02x%02x srcc=%02x%02x%02x%02x dstmid=%02x%02x%02x%02x\n",
++					    olive_scale_total, sp0[0], sp0[1], sp0[2], sp0[3],
++					    spc[0], spc[1], spc[2], spc[3],
++					    dp0[0], dp0[1], dp0[2], dp0[3]);
+ 				}
+ 			if (w > 0 && h > 0 && s->elementWidth == 1 && s->elementHeight == 1 &&
+ 			    s->memory != NULL && last <= s->memory->getLength()) {
