@@ -1,0 +1,126 @@
+Subject: [PATCH 0276] olive: HW-CRC FW download redo as FW-entry stage F1
+
+Full-segment SRAM readback is byte-perfect, yet the chip never
+leaves bootloader mode (trim still readable) after the simple
+download + boot-ready. Our trim pattern (0B .. 25 65 03) selects
+the NT36672A entry (hw_crc=1) before the NT36525 fallback in trim
+tables (moto nvt_spi_trim_id_table order), i.e. the HW-CRC loader
+flow may be required: set_bld_hw_crc banks (ILM/DLM DES/LENGTH/
+G_CHECKSUM from bin header CRCs), rewrite segments, bld_crc_enable
+(0x3F30E bit7), fw_crc_enable (clear reset status + HOST_CMD=0xAE),
+BOOT_RDY left high (no POR_CD). Add as stage F1 after the E1-E3
+attempts on the QUP transport.
+diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
+--- a/bsd/dev/olive_nvt_touch.c
++++ b/bsd/dev/olive_nvt_touch.c
+@@ -320,6 +320,29 @@
+ 	    name, rc, ok ? "OK" : "MISMATCH", rb[0], rb[1], rb[2], rb[3],
+ 	    fwdata[bin_addr], fwdata[bin_addr + 1], fwdata[bin_addr + 2],
+ 	    fwdata[bin_addr + 3]);
++}
++
++static void
++nvt_set_bld_crc_bank(uint32_t des_addr, uint32_t sram_addr, uint32_t len_addr,
++    uint32_t size, uint32_t gcsum_addr, uint32_t crc)
++{
++	uint8_t buf[5];
++	nvt_set_page(des_addr);
++	buf[0] = (uint8_t)(des_addr & 0x7Fu);
++	buf[1] = (uint8_t)(sram_addr & 0xFFu);
++	buf[2] = (uint8_t)((sram_addr >> 8) & 0xFFu);
++	buf[3] = (uint8_t)((sram_addr >> 16) & 0xFFu);
++	nvt_write_cmd(buf, 4);
++	buf[0] = (uint8_t)(len_addr & 0x7Fu);
++	buf[1] = (uint8_t)(size & 0xFFu);
++	buf[2] = (uint8_t)((size >> 8) & 0xFFu);
++	nvt_write_cmd(buf, 3);
++	buf[0] = (uint8_t)(gcsum_addr & 0x7Fu);
++	buf[1] = (uint8_t)(crc & 0xFFu);
++	buf[2] = (uint8_t)((crc >> 8) & 0xFFu);
++	buf[3] = (uint8_t)((crc >> 16) & 0xFFu);
++	buf[4] = (uint8_t)((crc >> 24) & 0xFFu);
++	nvt_write_cmd(buf, 5);
+ }
+ 
+ static int
+@@ -624,6 +647,80 @@
+ 		    stage, state, tb[0], tb[3], tb[4]);
+ 	}
+ 	}
++	/* F1: HW-CRC download redo (moto nvt_spi_download_firmware_hw_crc):
++	 * eng reset -> bootloader reset -> set_bld_hw_crc banks (ILM/DLM
++	 * DES/LEN/G_CHECKSUM from bin header CRCs at 0x18/0x1C) -> rewrite
++	 * all segments -> bld_crc_enable (0x3F30E bit7) -> fw_crc_enable
++	 * (clear reset status + HOST_CMD 0xAE) -> BOOT_RDY=1 left high. */
++	if (!(state >= NVT_RST_REK && state <= NVT_RST_MAX)) {
++		const uint8_t *fwdata = olive_nvt_fw;
++		uint32_t end = nvt_fw_word(fwdata, 0);
++		uint32_t info_sec_num = 0, ovly_sec_num = 0, partitions, list;
++		uint32_t dlm_bin = 0;
++		{
++			int cascade = (fwdata[0x20] & 0x02) >> 1;
++			uint32_t pos = 0x30;
++			while (pos < (cascade ? end / 2 : end)) {
++				info_sec_num++;
++				pos += 0x10;
++			}
++			if (cascade)
++				info_sec_num++;
++		}
++		if ((fwdata[0x28] & 0x10) != 0)
++			ovly_sec_num = fwdata[0x28] & 0x0Fu;
++		partitions = 2 + info_sec_num + ovly_sec_num;
++		nvt_wr(nvt_rst, 4, 0);
++		delay(1000);
++		nvt_write_addr(NVT_ENG_RST_ADDR, 0x5A);
++		delay(1000);
++		nvt_wr(nvt_rst, 4, (1u << 1));
++		delay(10000);
++		nvt_write_addr(0x3F0FEu, 0x69);
++		delay(5000);
++		nvt_write_addr(NVT_RD_FAST_ADDR, 0x00);
++		nvt_set_bld_crc_bank(0x3F128u, nvt_fw_word(fwdata, 4),
++		    0x3F118u, nvt_fw_word(fwdata, 8), 0x3F100u,
++		    nvt_fw_word(fwdata, 0x18));
++		nvt_set_bld_crc_bank(0x3F12Cu, nvt_fw_word(fwdata, 16),
++		    0x3F130u, nvt_fw_word(fwdata, 20), 0x3F104u,
++		    nvt_fw_word(fwdata, 0x1C));
++		for (list = 0; list < partitions; list++) {
++			uint32_t sram_addr, size, bin_addr;
++			if (list < 2) {
++				bin_addr = nvt_fw_word(fwdata, list * 12);
++				sram_addr = nvt_fw_word(fwdata, 4 + list * 12);
++				size = nvt_fw_word(fwdata, 8 + list * 12);
++				if (list == 1)
++					dlm_bin = bin_addr;
++			} else if (list < 2 + info_sec_num) {
++				uint32_t pos = 0x30 + 0x10 * (list - 2);
++				sram_addr = nvt_fw_word(fwdata, pos);
++				size = nvt_fw_word(fwdata, pos + 4);
++				bin_addr = nvt_fw_word(fwdata, pos + 8);
++			} else {
++				uint32_t pos = dlm_bin + 0x10 * (list - 2 - info_sec_num);
++				sram_addr = nvt_fw_word(fwdata, pos);
++				size = nvt_fw_word(fwdata, pos + 4);
++				bin_addr = nvt_fw_word(fwdata, pos + 8);
++			}
++			if (size == 0)
++				continue;
++			if (nvt_write_sram(fwdata, sram_addr, size + 1, bin_addr) != 0) {
++				printf("OLIVE NVT: F1 seg %u write failed\n", list);
++				break;
++			}
++		}
++		{
++			uint8_t v = 0;
++			nvt_read_regs(0x3F30Eu, (uint8_t)(0x3F30Eu & 0x7Fu), &v, 1);
++			nvt_write_addr(0x3F30Eu, (uint8_t)(v | 0x80u));
++		}
++		nvt_write_addr(NVT_EVENT_BUF | NVT_MAP_RESET, 0x00);
++		nvt_write_addr(NVT_EVENT_BUF | 0x50u, 0xAE);
++		nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);
++		printf("OLIVE NVT: fw-enter F1 (hw_crc) done\n");
++	}
+ 	for (int i = 0; i < 300; i++) {
+ 		uint8_t rb[5] = { 0 };
+ 		if (nvt_read_regs(NVT_EVENT_BUF | NVT_MAP_RESET,
