@@ -1,0 +1,47 @@
+Subject: [PATCH 0280] olive: pure HW-CRC download loop (no eng cycle) + CRC-done poll
+
+BLD CRC registers after download: golden checksums programmed
+correctly but result registers 0 and flags 0 - the CRC engine
+never ran. The moto HW-CRC download loop has no eng-reset/GPIO
+cycle (bootloader_reset -> banks -> write -> crc enables ->
+boot-ready); our flow added an eng cycle before bootloader
+reset, which may leave the chip unable to start the CRC/boot
+sequence. Remove the eng cycle (pure moto loop) and poll the
+CRC-done flag (0x3F133 bit2) after boot-ready.
+diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
+--- a/bsd/dev/olive_nvt_touch.c
++++ b/bsd/dev/olive_nvt_touch.c
+@@ -358,13 +358,6 @@
+ 	 * eng reset (TP_RST low) -> bootloader reset -> set_bld_hw_crc
+ 	 * banks -> write segments -> bld_crc_enable -> fw_crc_enable ->
+ 	 * BOOT_RDY left high (no POR_CD in this flow). */
+-	nvt_wr(nvt_rst, 4, 0);
+-	delay(1000);
+-	if (nvt_write_addr(NVT_ENG_RST_ADDR, 0x5A) != 0)
+-		printf("OLIVE NVT: eng reset write failed\n");
+-	delay(1000);
+-	nvt_wr(nvt_rst, 4, (1u << 1));
+-	delay(10000);
+ 	if (nvt_write_addr(0x3F0FEu, 0x69) != 0)
+ 		printf("OLIVE NVT: bootloader reset write failed\n");
+ 	delay(5000);
+@@ -440,6 +433,19 @@
+ 	/* boot ready (HW-CRC flow: BOOT_RDY left high, no POR_CD) */
+ 	nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);
+ 	delay(5000);
++	{
++		uint8_t fl = 0;
++		for (int t = 0; t < 200; t++) {
++			uint8_t fb[1] = { 0 };
++			if (nvt_read_regs(0x3F133u, (uint8_t)(0x3F133u & 0x7Fu), fb,
++			    sizeof(fb)) == 0)
++				fl = fb[0];
++			if (fl & 0x04u)
++				break;
++			delay(10000);
++		}
++		printf("OLIVE NVT: crc flags after boot_ready = %02x\n", fl);
++	}
+ 	return 0;
+ }
+ 
