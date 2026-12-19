@@ -1,0 +1,40 @@
+Subject: [PATCH 0267] olive: wait longer for FW boot after bootloader reset (poll + fwinfo retries)
+
+Trim read now matches downstream exactly (0b 00 00 25 65 03), but
+reads after the second bootloader reset return 0xFF: the chip
+holds MISO tri-stated while its firmware boots from flash, longer
+than the 1 s reset-state poll. Extend the reset-complete poll to
+500 x 10 ms with progress prints, and retry the FW-info read up to
+10 times (200 ms apart) until the checksum and axis counts are sane.
+diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
+--- a/bsd/dev/olive_nvt_touch.c
++++ b/bsd/dev/olive_nvt_touch.c
+@@ -387,17 +387,27 @@
+ 
+ 	/* poll reset-complete state */
+ 	uint8_t state = 0;
+-	for (int i = 0; i < 100; i++) {
++	for (int i = 0; i < 500; i++) {
+ 		uint8_t b[5] = { 0 };
+ 		if (nvt_read_regs(NVT_EVENT_BUF | NVT_MAP_RESET, NVT_MAP_RESET, b, 5) == 0)
+ 			state = b[0];
+ 		if (state >= NVT_RST_REK && state <= NVT_RST_MAX)
+ 			break;
++		if ((i % 50) == 49)
++			printf("OLIVE NVT: rst poll i=%d state=0x%02x\n", i + 1, state);
+ 		delay(10000);
+ 	}
+ 
+ 	uint8_t fw[16] = { 0 };
+ 	int rc_fw = nvt_read_regs(NVT_EVENT_BUF | NVT_MAP_FWINFO, NVT_MAP_FWINFO, fw, 16);
++	for (int attempt = 0; attempt < 10; attempt++) {
++		if (rc_fw == 0 && (fw[0] + fw[1] == 0xFF) && fw[2] > 0 && fw[3] > 0)
++			break;
++		printf("OLIVE NVT: fwinfo attempt %d rc=%d fw=%02x %02x x=%u y=%u\n",
++		    attempt + 1, rc_fw, fw[0], fw[1], fw[2], fw[3]);
++		delay(200000);
++		rc_fw = nvt_read_regs(NVT_EVENT_BUF | NVT_MAP_FWINFO, NVT_MAP_FWINFO, fw, 16);
++	}
+ 	uint8_t pidb[2] = { 0 };
+ 	int rc_pid = nvt_read_regs(NVT_EVENT_BUF | NVT_MAP_PROJECTID, NVT_MAP_PROJECTID, pidb, 2);
+ 	unsigned pid = ((unsigned)pidb[1] << 8) | pidb[0];
