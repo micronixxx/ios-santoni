@@ -1,0 +1,173 @@
+Subject: [PATCH 0273] olive: bitbang SPI transport for NVT touch (santoni-keys style)
+
+Replace the QUP3 FIFO SPI transport with software bitbang SPI on
+TLMM GPIOs (MOSI/CS/SCLK outputs, MISO input pull-up, mode 0 MSB
+first, ~500 kHz), like santoni_keys_thread bitbangs I2C on ugg.
+Eliminates QUP clock/FIFO/CS programming from the equation; the
+upper Novatek protocol (set_page, trim/FW-info reads, FW download
+0271, event poll) is unchanged. QUP3 clock/vote programming and
+pin muxing to blsp_spi3 are removed; pins are plain GPIOs.
+diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
+--- a/bsd/dev/olive_nvt_touch.c
++++ b/bsd/dev/olive_nvt_touch.c
+@@ -74,6 +74,7 @@
+ #define NVT_RST_MAX       0xAFu
+ 
+ static vm_offset_t nvt_qup, nvt_rst;
++static vm_offset_t nvt_mosi, nvt_miso, nvt_cs, nvt_sclk;
+ static bool nvt_started;
+ static unsigned nvt_absx, nvt_absy;
+ 
+@@ -115,69 +116,32 @@
+ 		__asm__ volatile("dmb ish" ::: "memory");
+ }
+ 
+-/* Full-duplex FIFO transfer on CS0, polled (mainline spi_qup_io_config). */
++/* Bitbang SPI (mode 0, MSB first) on TLMM GPIOs, santoni-keys style:
++ * MOSI/CS/SCLK outputs, MISO input pull-up. Replaces the QUP3 FIFO
++ * transport (0273): eliminates QUP clock/FIFO/CS programming from
++ * the equation; upper Novatek protocol (set_page, read/write,
++ * FW download, poll) is unchanged. ~500 kHz with 1 us half-cycles. */
+ static int
+ nvt_spi_xfer(const uint8_t *tx, uint8_t *rx, unsigned len)
+ {
+-	if (nvt_set_state(QUP_STATE_RESET) != 0)
++	if (!nvt_mosi || !nvt_miso || !nvt_cs || !nvt_sclk)
+ 		return -1;
+-	nvt_wr(nvt_qup, QUP_MX_READ_CNT, len);
+-	nvt_wr(nvt_qup, QUP_MX_WRITE_CNT, len);
+-	nvt_wr(nvt_qup, QUP_MX_INPUT_CNT, 0);
+-	nvt_wr(nvt_qup, QUP_MX_OUTPUT_CNT, 0);
+-	uint32_t iomode = nvt_rd(nvt_qup, QUP_IO_MODE);
+-	iomode &= ~((3u << 14) | (3u << 12) | (3u << 10)); /* FIFO in/out, no pack */
+-	nvt_wr(nvt_qup, QUP_IO_MODE, iomode);
+-	uint32_t ctl = nvt_rd(nvt_qup, SPI_IO_CONTROL);
+-	ctl &= ~((1u << 8) | (3u << 2) | (1u << 11) | (1u << 10)); /* MX_CS off, CS0, CPOL=0 */
+-	ctl |= SPI_IO_NO_TRI;
+-	nvt_wr(nvt_qup, SPI_IO_CONTROL, ctl);
+-	uint32_t cfg = nvt_rd(nvt_qup, SPI_CONFIG);
+-	cfg &= ~((1u << 10) | (1u << 8)); /* HS_MODE off (<26MHz), no loopback */
+-	cfg |= SPI_CFG_INPUT_FIRST;      /* CPHA=0 */
+-	nvt_wr(nvt_qup, SPI_CONFIG, cfg);
+-	cfg = nvt_rd(nvt_qup, QUP_CONFIG);
+-	cfg &= ~((1u << 7) | (1u << 6) | 0x1fu);
+-	cfg |= 7u | QUP_CONFIG_SPI_MODE; /* 8 bits/word */
+-	nvt_wr(nvt_qup, QUP_CONFIG, cfg);
+-	nvt_wr(nvt_qup, QUP_OP_MASK, 0);
+-
+-	if (nvt_set_state(QUP_STATE_RUN) != 0)
+-		return -2;
+-	if (nvt_set_state(QUP_STATE_PAUSE) != 0)
+-		return -3;
+-	ctl = nvt_rd(nvt_qup, SPI_IO_CONTROL);
+-	nvt_wr(nvt_qup, SPI_IO_CONTROL, ctl | SPI_IO_FORCE_CS); /* assert CS0 */
+-	if (nvt_set_state(QUP_STATE_RUN) != 0)
+-		return -4;
+-
+-	unsigned sent = 0, got = 0;
+-	for (int i = 0; i < 200000 && got < len; i++) {
+-		uint32_t op = nvt_rd(nvt_qup, QUP_OPERATIONAL);
+-		if (op & QUP_OP_OUT_SVC)
+-			nvt_wr(nvt_qup, QUP_OPERATIONAL, op & QUP_OP_OUT_SVC);
+-		if (sent < len && !(nvt_rd(nvt_qup, QUP_OPERATIONAL) & QUP_OP_OUT_FIFO_FULL)) {
+-			/* FIFO mode, 8-bit words: one byte per FIFO word in MSB
+-			 * (mainline spi_qup_write_to_fifo with w_size=1). Packing
+-			 * 4 bytes/word here made the chip see every 4th byte. */
+-			nvt_wr(nvt_qup, QUP_OUT_FIFO, (uint32_t)tx[sent] << 24);
+-			sent++;
+-		}
+-		while (got < len && (nvt_rd(nvt_qup, QUP_OPERATIONAL) & QUP_OP_IN_NOT_EMPTY)) {
+-			uint32_t w = nvt_rd(nvt_qup, QUP_IN_FIFO);
+-			rx[got++] = (uint8_t)(w & 0xFFu); /* low byte, w_size=1 */
+-		}
+-		if ((nvt_rd(nvt_qup, QUP_ERROR_FLAGS) & 0x7cu) ||
+-		    (nvt_rd(nvt_qup, SPI_ERROR_FLAGS) & 0x3u)) {
+-			nvt_wr(nvt_qup, SPI_IO_CONTROL, ctl);
+-			nvt_set_state(QUP_STATE_RESET);
+-			return -5;
+-		}
+-		delay(1);
+-	}
+-	nvt_wr(nvt_qup, SPI_IO_CONTROL, ctl); /* deassert CS */
+-	nvt_set_state(QUP_STATE_RESET);
+-	return (got == len) ? 0 : -6;
++	nvt_wr(nvt_cs, 4, 0);
++	for (unsigned i = 0; i < len; i++) {
++		uint8_t inb = 0;
++		for (int b = 7; b >= 0; b--) {
++			nvt_wr(nvt_mosi, 4, ((tx[i] >> b) & 1u) ? (1u << 1) : 0u);
++			delay(1);
++			nvt_wr(nvt_sclk, 4, (1u << 1));
++			delay(1);
++			if (nvt_rd(nvt_miso, 4) & 1u)
++				inb |= (uint8_t)(1u << b);
++			nvt_wr(nvt_sclk, 4, 0);
++		}
++		rx[i] = inb;
++	}
++	nvt_wr(nvt_cs, 4, (1u << 1));
++	return 0;
+ }
+ 
+ static int
+@@ -483,41 +447,27 @@
+ 		printf("OLIVE NVT: ml_io_map failed\n");
+ 		return;
+ 	}
+-	/* BLSP1 AHB vote + QUP3 core clock 9.6 MHz (19.2 XO / 2 via M/N/D) */
+-	nvt_wr(vote, 0x04, nvt_rd(vote, 0x04) | (1u << 10));
+-	/* BLSP1 QUP3 SPI RCG at GCC+0x4024 (cmd_rcgr): XO direct
+-	 * (srcsel 0, mode bypass, srcdiv 0) -> 19.2 MHz core clock,
+-	 * ROOT_EN in CMD. SPI branch enable at GCC+0x401c bit 0 (halt
+-	 * status bit 19). The previous code programmed the I2C RCG
+-	 * (0x4000) and I2C branch (0x4020) by mistake. */
+-	nvt_wr(qup_clk, 0x28, 0);              /* RCG CFG */
+-	nvt_wr(qup_clk, 0x24, 3u);             /* RCG CMD update | ROOT_EN */
+-	for (int i = 0; i < 1000 && (nvt_rd(qup_clk, 0x24) & 1u); i++)
+-		delay(1);
+-	nvt_wr(qup_clk, 0x1c, nvt_rd(qup_clk, 0x1c) | 1u); /* SPI branch enable */
+-	for (int i = 0; i < 1000 && (nvt_rd(qup_clk, 0x1c) & (1u << 19)); i++)
+-		delay(1);
+-	printf("OLIVE NVT: clks ahb=%#x rcgcfg=%#x branch=%#x\n",
+-	    nvt_rd(vote, 0x04), nvt_rd(qup_clk, 0x28), nvt_rd(qup_clk, 0x1c));
+-	delay(100);
+-
+-	nvt_gpio_mux(NVT_PIN_MOSI);
+-	nvt_gpio_mux(NVT_PIN_MISO);
+-	nvt_gpio_mux(NVT_PIN_CS0);
+-	nvt_gpio_mux(NVT_PIN_SCLK);
+-
+-	/* QUP3 SPI housekeeping (mainline spi_qup_init order) */
+-	nvt_wr(nvt_qup, QUP_SW_RESET, 1);
+-	delay(5);
+-	if (nvt_set_state(QUP_STATE_RESET) != 0) {
+-		printf("OLIVE NVT: QUP reset state failed\n");
++	/* Bitbang SPI pins (santoni_sdhci tlmm helpers style): MOSI/CS/SCLK
++	 * GPIO outputs (funcsel 0, OE bit9, 8 mA), MISO input pull-up.
++	 * QUP3 is not used in this transport. */
++	nvt_mosi = ml_io_map(NVT_TLMM_PA + (uint64_t)NVT_PIN_MOSI * 0x1000ULL, 0x1000);
++	nvt_miso = ml_io_map(NVT_TLMM_PA + (uint64_t)NVT_PIN_MISO * 0x1000ULL, 0x1000);
++	nvt_cs = ml_io_map(NVT_TLMM_PA + (uint64_t)NVT_PIN_CS0 * 0x1000ULL, 0x1000);
++	nvt_sclk = ml_io_map(NVT_TLMM_PA + (uint64_t)NVT_PIN_SCLK * 0x1000ULL, 0x1000);
++	if (!nvt_mosi || !nvt_miso || !nvt_cs || !nvt_sclk) {
++		printf("OLIVE NVT: bitbang pin map failed\n");
+ 		return;
+ 	}
+-	nvt_wr(nvt_qup, QUP_OPERATIONAL, 0);
+-	nvt_wr(nvt_qup, QUP_OP_MASK, 0);
+-	nvt_wr(nvt_qup, SPI_ERROR_FLAGS_EN, 0x3u);
+-	nvt_wr(nvt_qup, SPI_CONFIG, 0);
+-	nvt_wr(nvt_qup, SPI_IO_CONTROL, SPI_IO_NO_TRI);
++	nvt_wr(nvt_mosi, 0, (1u << 9) | (3u << 6));
++	nvt_wr(nvt_cs, 0, (1u << 9) | (3u << 6));
++	nvt_wr(nvt_sclk, 0, (1u << 9) | (3u << 6));
++	nvt_wr(nvt_miso, 0, 3u); /* input pull-up */
++	nvt_wr(nvt_mosi, 4, 0);
++	nvt_wr(nvt_sclk, 4, 0);
++	nvt_wr(nvt_cs, 4, (1u << 1));
++	__asm__ volatile("dmb ish" ::: "memory");
++	printf("OLIVE NVT: bitbang SPI ready miso=%u\n",
++	    (unsigned)(nvt_rd(nvt_miso, 4) & 1u));
+ 
+ 	/* hw reset pulse: low 10 ms, high 150 ms (pine timing) */
+ 	nvt_wr(nvt_rst, 0, (1u << 9)); /* output enable */
