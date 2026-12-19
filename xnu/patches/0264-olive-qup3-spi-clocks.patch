@@ -1,0 +1,42 @@
+Subject: [PATCH 0264] olive: program BLSP1 QUP3 SPI RCG/branch clocks (were I2C regs)
+
+The stage-1 clock setup wrote the QUP3 I2C RCG (GCC+0x4000) M/N/D/CFG
+and enabled the I2C branch (0x4020), copied from pine's I2C touch
+code. SDM429w GCC has separate SPI/I2C RCGs and branches: SPI RCG
+cmd_rcgr at GCC+0x4024, SPI branch enable/halt at GCC+0x401c. With
+the SPI branch never enabled the QUP3 core clock stayed off and
+every SPI transfer timed out (fw_rc=-1). Program the SPI RCG to XO
+direct (srcsel 0, mode bypass, srcdiv 0 -> 19.2 MHz core, ROOT_EN)
+and enable the SPI branch (poll halt bit 19), logging readbacks.
+The BLSP1 AHB vote (GCC+0x45004 bit 10) was already correct.
+diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
+--- a/bsd/dev/olive_nvt_touch.c
++++ b/bsd/dev/olive_nvt_touch.c
+@@ -316,14 +316,20 @@
+ 	}
+ 	/* BLSP1 AHB vote + QUP3 core clock 9.6 MHz (19.2 XO / 2 via M/N/D) */
+ 	nvt_wr(vote, 0x04, nvt_rd(vote, 0x04) | (1u << 10));
+-	nvt_wr(qup_clk, 0x08, 1u);            /* M = 1 */
+-	nvt_wr(qup_clk, 0x0c, 0xfeu);         /* N = 2 (reg = ~(N-1)) */
+-	nvt_wr(qup_clk, 0x10, 0xfdu);         /* D = 2 (reg = ~D) */
+-	nvt_wr(qup_clk, 0x04, (2u << 12));    /* CFG: M/N/D mode, XO src, div bypass */
+-	nvt_wr(qup_clk, 0x00, nvt_rd(qup_clk, 0x00) | 1u); /* CMD update */
+-	for (int i = 0; i < 1000 && (nvt_rd(qup_clk, 0x00) & 1u); i++)
++	/* BLSP1 QUP3 SPI RCG at GCC+0x4024 (cmd_rcgr): XO direct
++	 * (srcsel 0, mode bypass, srcdiv 0) -> 19.2 MHz core clock,
++	 * ROOT_EN in CMD. SPI branch enable at GCC+0x401c bit 0 (halt
++	 * status bit 19). The previous code programmed the I2C RCG
++	 * (0x4000) and I2C branch (0x4020) by mistake. */
++	nvt_wr(qup_clk, 0x28, 0);              /* RCG CFG */
++	nvt_wr(qup_clk, 0x24, 3u);             /* RCG CMD update | ROOT_EN */
++	for (int i = 0; i < 1000 && (nvt_rd(qup_clk, 0x24) & 1u); i++)
+ 		delay(1);
+-	nvt_wr(qup_clk, 0x20, nvt_rd(qup_clk, 0x20) | 1u); /* CBCR enable */
++	nvt_wr(qup_clk, 0x1c, nvt_rd(qup_clk, 0x1c) | 1u); /* SPI branch enable */
++	for (int i = 0; i < 1000 && (nvt_rd(qup_clk, 0x1c) & (1u << 19)); i++)
++		delay(1);
++	printf("OLIVE NVT: clks ahb=%#x rcgcfg=%#x branch=%#x\n",
++	    nvt_rd(vote, 0x04), nvt_rd(qup_clk, 0x28), nvt_rd(qup_clk, 0x1c));
+ 	delay(100);
+ 
+ 	nvt_gpio_mux(NVT_PIN_MOSI);
