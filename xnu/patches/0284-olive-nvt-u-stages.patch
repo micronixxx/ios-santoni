@@ -102,7 +102,7 @@ diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
  			uint8_t fb[1] = { 0 };
  			uint8_t rb[5] = { 0 };
  			if (nvt_read_regs(0x3F133u, (uint8_t)(0x3F133u & 0x7Fu), fb,
-@@ -750,8 +709,14 @@
+@@ -750,8 +709,15 @@
  			delay(10000);
  		}
  		state = rst;
@@ -116,6 +116,7 @@ diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
 +		nvt_read_regs(nvt_event_base | 0x51u, 0x51u, hb, sizeof(hb));
 +		printf("OLIVE NVT: handshaking @%#x = %02x %02x %02x %02x\n",
 +		    nvt_event_base, hb[0], hb[1], hb[2], hb[3]);
++	}
  	}
  	for (int i = 0; i < 300; i++) {
  		uint8_t rb[5] = { 0 };
