@@ -1,0 +1,59 @@
+Subject: [PATCH 0272] olive: verify FW segment writes by SRAM readback
+
+After download (0271) all segment writes returned success but the
+chip still never reached FW mode (reset-state/FW-info reads 0xFF).
+Add readback verification of the ILM/DLM segment heads in SRAM and
+a trim re-read after boot-ready to distinguish "data never landed"
+(write framing/page issue) from "data landed but boot-ready
+sequence wrong" (trim mode change visible).
+diff --git a/bsd/dev/olive_nvt_touch.c b/bsd/dev/olive_nvt_touch.c
+--- a/bsd/dev/olive_nvt_touch.c
++++ b/bsd/dev/olive_nvt_touch.c
+@@ -273,6 +273,24 @@
+ 	    ((uint32_t)fwdata[off + 2] << 16) | ((uint32_t)fwdata[off + 3] << 24);
+ }
+ 
++static void
++nvt_readback_check(const uint8_t *fwdata, uint32_t sram_addr, uint32_t bin_addr,
++    const char *name)
++{
++	uint8_t rb[16] = { 0 };
++	int rc = nvt_read_regs(sram_addr, (uint8_t)(sram_addr & 0x7Fu), rb,
++	    sizeof(rb));
++	int ok = (rc == 0);
++	for (int i = 0; ok && i < 16; i++) {
++		if (rb[i] != fwdata[bin_addr + i])
++			ok = 0;
++	}
++	printf("OLIVE NVT: readback %s rc=%d %s got %02x %02x %02x %02x want %02x %02x %02x %02x\n",
++	    name, rc, ok ? "OK" : "MISMATCH", rb[0], rb[1], rb[2], rb[3],
++	    fwdata[bin_addr], fwdata[bin_addr + 1], fwdata[bin_addr + 2],
++	    fwdata[bin_addr + 3]);
++}
++
+ static int
+ nvt_download_firmware(void)
+ {
+@@ -348,12 +366,22 @@
+ 			printf("OLIVE NVT: segment %u write failed\n", list);
+ 			return -4;
+ 		}
++		if (list == 0 || list == 1)
++			nvt_readback_check(fwdata, sram_addr, bin_addr,
++			    list == 0 ? "ILM" : "DLM");
+ 	}
+ 	/* boot ready + POR CD (non-HW-CRC path) */
+ 	nvt_write_addr(NVT_BOOT_RDY_ADDR, 1);
+ 	delay(5000);
+ 	nvt_write_addr(NVT_BOOT_RDY_ADDR, 0);
+ 	nvt_write_addr(NVT_POR_CD_ADDR, 0xA0);
++	{
++		uint8_t trim2[6] = { 0 };
++		int rc2 = nvt_read_regs(NVT_CHIP_VER_TRIM_ADDR,
++		    (uint8_t)(NVT_CHIP_VER_TRIM_ADDR & 0xFFu), trim2, sizeof(trim2));
++		printf("OLIVE NVT: trim-after-bootready rc=%d %02x %02x %02x %02x %02x %02x\n",
++		    rc2, trim2[0], trim2[1], trim2[2], trim2[3], trim2[4], trim2[5]);
++	}
+ 	return 0;
+ }
+ 
