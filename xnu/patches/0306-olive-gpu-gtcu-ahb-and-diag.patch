@@ -1,0 +1,55 @@
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -564,9 +564,11 @@
+     if (!change(p, SG_CC, CC_GX, waits | 1u, 0x00285000u)) return false;
+     wait_us(p, 2);
+     if (!poll(p, SG_CC, CC_GX, BIT(31), BIT(31), 10000)) return false;
+-    /* BIMC_GFX depends on APSS_TCU; establish the SMMU votes FIRST. */
+-    if (!change(p, SG_VOTE, CC_VOTE, CC_VOTE_MASK, CC_VOTE_MASK)) return false;
+-    static const uint32_t tcu[] = {0x10, 0x18, 0x20};
++    /* BIMC_GFX depends on APSS_TCU; establish the SMMU votes FIRST.
++     * Include GTCU_AHB (vote bit13 / 0x12044) as well as TCU/TBU branches. */
++    if (!change(p, SG_VOTE, CC_VOTE, CC_VOTE_MASK | BIT(13), CC_VOTE_MASK | BIT(13)))
++        return false;
++    static const uint32_t tcu[] = {0x10, 0x18, 0x20, 0x44};
+     for (unsigned i = 0; i < COUNT(tcu); i++)
+         if (!poll(p, SG_TCU, tcu[i], BIT(31), 0, 10000)) return false;
+     static const uint32_t branches[] = {0x4c, 0x40, 0x30, 0x34, 0x28, 0x20};
+@@ -1339,6 +1341,9 @@
+     trace(p, "before powered GPU read", 0x01c00000, 0x40000, mode);
+     if (!ops->map(ops->ctx, SG_GPU, 0x01c00000, 0x40000)) { report->error = SG_NO_MAP; goto done; }
+     p->gpu_live = true;
++    uint32_t rbbm = read32(p, SG_GPU, SG_STATUS);
++    trace(p, "GPU RBBM status initial", rbbm, 0, 0);
++    report->status = rbbm;
+     report->vbif = read32(p, SG_GPU, SG_VBIF_VERSION);
+     uint32_t aon = read32(p, SG_GPU, SG_AON_LO);
+     wait_us(p, 1000);
+--- a/bsd/dev/santoni_gpu.c
++++ b/bsd/dev/santoni_gpu.c
+@@ -134,6 +134,12 @@
+         uint32_t sleep_after = vote[2];
+         printf("SANTONI GPU: GPLL0 vote %08x -> %08x sleep %08x -> %08x\n",
+             before, after, sleep_before, sleep_after);
++        vm_offset_t pll = ml_io_map(0x01821000u, 0x1000u);
++        if (pll) {
++            __asm__ volatile("dsb sy" ::: "memory");
++            volatile uint32_t *pr = (volatile uint32_t *)pll;
++            printf("SANTONI GPU: GPLL0 MODE/STATUS [%08x %08x]\n", pr[0], pr[0x1c / 4]);
++        }
+     }
+ }
+ 
+@@ -145,6 +151,12 @@
+         return false;
+     if (!sg.maps[block]) sg.maps[block] = ml_io_map(pa, bytes);
+     sg.sizes[block] = bytes;
++    if (block == SG_GPU && sg.maps[block]) {
++        printf("SANTONI GPU: GPU map va/pa/pa+v %lx %x %x\n",
++            (unsigned long)sg.maps[block],
++            (uint32_t)pmap_find_phys(kernel_pmap, sg.maps[block]) << 12,
++            (uint32_t)pmap_find_phys(kernel_pmap, sg.maps[block] + SG_VBIF_VERSION) << 12);
++    }
+     if (block == SG_VOTE && sg.maps[block]) sgpu_rpm_prereqs();
+     return sg.maps[block] != 0;
+ }

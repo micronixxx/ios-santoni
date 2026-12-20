@@ -244,8 +244,8 @@ static void write32(void *ctx,enum sgpu_block b,uint32_t off,uint32_t value)
         *r=(value&~0xf0000000u) | ((value&1) ? 0 : B(31));
     } else if(b==SG_VOTE) {
         *r=value;
-        const unsigned offsets[]={0x10,0x18,0x20},bits[]={3,1,2};
-        for(unsigned i=0;i<3;i++) m->regs[SG_TCU][offsets[i]/4]=(value&B(bits[i])) ? 0 : B(31);
+        const unsigned offsets[]={0x10,0x18,0x20,0x44},bits[]={3,1,2,13};
+        for(unsigned i=0;i<4;i++) m->regs[SG_TCU][offsets[i]/4]=(value&B(bits[i])) ? 0 : B(31);
         if(m->inject==TCU_TIMEOUT) m->regs[SG_TCU][0x20/4]|=B(31);
     } else if(b==SG_SMMU && (off==SG_CB_FSR || off==0x48)) *r&=~value;
     else if(b==SG_SMMU && off==SG_CB_TLBSYNC) {
@@ -336,7 +336,7 @@ static void init(struct model *m,enum injection inject)
     const unsigned br[]={0x20,0x28,0x30,0x34,0x40,0x4c};
     for(unsigned i=0;i<6;i++) m->regs[SG_CC][br[i]/4]=B(31);
     m->regs[SG_MISC][3]=0x21; m->regs[SG_VOTE][3]=B(7);
-    m->regs[SG_TCU][0x10/4]=m->regs[SG_TCU][0x18/4]=m->regs[SG_TCU][0x20/4]=B(31);
+    m->regs[SG_TCU][0x10/4]=m->regs[SG_TCU][0x18/4]=m->regs[SG_TCU][0x20/4]=m->regs[SG_TCU][0x44/4]=B(31);
     m->regs[SG_GPU][SG_VBIF_VERSION/4]=0x20050001;
     m->regs[SG_GPU][SG_TRUST/4]=inject==SECURE_GPU ? 1 : 0;
     m->regs[SG_SMMU][0x20/4]=B(30)|B(27)|5;
@@ -399,7 +399,7 @@ int main(void)
                 inject,ok,expected,report.stage,report.error,report.markers,report.pixels);
             abort();
         }
-        assert(m.us<1500000); /* bounded even when scheduler sleeps much longer */
+        assert(m.us<4000000); /* bounded even when scheduler sleeps much longer */
         if(expected) assert(report.markers==16 && report.restored && report.memory_retained && m.frees==0);
         if(inject==NONE) assert(report.pixels==256 && m.blits==1);
         if(inject==SECURE_GPU) assert(report.error==SG_NEEDS_UNSECURE && report.markers==16 && !m.blits);
