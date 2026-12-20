@@ -1,0 +1,117 @@
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -10,6 +10,7 @@
+ #if defined(SWEET)
+ #include <stdint.h>
+ #include <kern/misc_protos.h>
++#include <pexpert/device_tree.h>
+ 
+ #if defined(SANTONI)
+ static volatile uint8_t *early_fb = (volatile uint8_t *)(uintptr_t)0x90001000;
+@@ -77,6 +78,8 @@
+ static unsigned int early_head_len;
+ static unsigned int early_line_ready;
+ static uint32_t early_line_fg = EARLY_TEXT;
++static const uint8_t *early_logo_rle;
++static uint32_t early_logo_rle_len, early_logo_w, early_logo_h;
+ 
+ static void
+ early_fill(unsigned int x0, unsigned int y0, unsigned int x1, unsigned int y1,
+@@ -143,6 +146,30 @@
+ static void
+ early_draw_brand(uint32_t apple_c, uint32_t olive_c, uint32_t hi_c)
+ {
++	if (early_logo_rle && early_logo_w && early_logo_h) {
++		int x0 = ((int)EARLY_W - (int)early_logo_w) / 2;
++		int y0 = 96 + (200 - (int)early_logo_h) / 2;
++		if (y0 < 72) y0 = 72;
++		uint32_t x = 0, y = 0, i = 0;
++		while (i + 4u <= early_logo_rle_len) {
++			unsigned int n = early_logo_rle[i];
++			uint32_t r = early_logo_rle[i + 1];
++			uint32_t g = early_logo_rle[i + 2];
++			uint32_t b = early_logo_rle[i + 3];
++			i += 4u;
++			for (unsigned int k = 0; k < n; k++) {
++				if (x < early_logo_w && y < early_logo_h && (r | g | b))
++					early_pixel24((unsigned int)x0 + x,
++					    (unsigned int)y0 + y, (r << 16) | (g << 8) | b);
++				if (++x == early_logo_w) {
++					x = 0;
++					if (++y == early_logo_h)
++						return;
++				}
++			}
++		}
++		return;
++	}
+ 	const int ax = 300, ay = 205, ox = 466, oy = 214;
+ 	for (int dy = -78; dy <= 64; dy++) {
+ 		for (int dx = -82; dx <= 82; dx++) {
+@@ -382,6 +409,38 @@
+ 	}
+ #endif
+ }
++
++void
++sweet_early_load_logo(void)
++{
++#if defined(SANTONI)
++	if (early_logo_rle != NULL) return;
++	DTEntry chosen = NULL;
++	const void *prop = NULL;
++	unsigned int size = 0;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    chosen == NULL)
++		return;
++	if (SecureDTGetProperty(chosen, "olive-logo", &prop, &size) != kSuccess ||
++	    prop == NULL || size <= 8u || size > 65536u)
++		return;
++	const uint8_t *p = (const uint8_t *)prop;
++	uint32_t w = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++	uint32_t h = (uint32_t)p[4] | ((uint32_t)p[5] << 8) |
++	    ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
++	if (w == 0 || h == 0 || w > EARLY_W || h > 260u) return;
++	early_logo_w = w;
++	early_logo_h = h;
++	early_logo_rle = p + 8;
++	early_logo_rle_len = size - 8u;
++	if (early_started && !early_panicking) {
++		early_fill(0, 0, EARLY_W, EARLY_LOG_Y, early_bg);
++		early_draw_header(0);
++		early_draw_footer();
++	}
++#endif
++}
+ 
+ void
+ sweet_early_putc(char c)
+--- a/osfmk/arm64/sweet_early.h
++++ b/osfmk/arm64/sweet_early.h
+@@ -12,6 +12,7 @@
+ void sweet_early_panic(const char *fmt, va_list *args);
+ void sweet_early_relocate(uint64_t base);
+ void sweet_early_disable(void);
++void sweet_early_load_logo(void);
+ #else
+ static inline void sweet_early_mark(unsigned int stage, const char *label)
+ {
+@@ -19,6 +20,7 @@
+ 	(void)label;
+ }
+ static inline void sweet_early_disable(void) {}
++static inline void sweet_early_load_logo(void) {}
+ #endif
+ 
+ #endif
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -366,6 +366,7 @@
+ 
+ 	PE_init_platform(FALSE, args); /* Get platform expert set up */
+ 	sweet_early_mark(2, "PE_init_platform done");
++	sweet_early_load_logo();
+ 
+ #if __arm64__
+ 	configure_timer_apple_regs();
