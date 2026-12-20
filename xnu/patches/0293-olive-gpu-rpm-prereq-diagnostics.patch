@@ -1,0 +1,293 @@
+Subject: [PATCH 0293] olive: diagnose GPU RPM prerequisites and retry once
+
+Kernel40 still aborted on the first SG_GPU read and the 0292 GPU trace
+showed all five RPM votes returning false.  Record the exact SMD map,
+open-handshake, send, reply and ACK stages in kernel memory and print
+them from the GPU adapter (whose trace lines survive in pstore), then
+retry the prerequisite votes once after a 5 s channel-settle delay.
+
+Diagnostic patch; host tests are not hardware proof.
+
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -3660,9 +3660,43 @@
+ 	return 0;
+ }
+ 
++struct santoni_rpm_diag {
++	uint32_t vote_stage, vote_id, vote_rx_remaining, vote_resp_len;
++	uint32_t vote_ack, vote_err, vote_loops, vote_flags;
++	uint32_t open_stage, open_rs1, open_rs2;
++	uint32_t map_stage, map_tbl, map_cid, map_isz, map_fsz;
++};
++
++static struct santoni_rpm_diag santoni_rpm_d;
++
++void
++santoni_rpm_diag_get(uint32_t *out)
++{
++	if (!out) return;
++	out[0] = santoni_rpm_d.vote_stage;
++	out[1] = santoni_rpm_d.vote_id;
++	out[2] = santoni_rpm_d.vote_rx_remaining;
++	out[3] = santoni_rpm_d.vote_resp_len;
++	out[4] = santoni_rpm_d.vote_ack;
++	out[5] = santoni_rpm_d.vote_err;
++	out[6] = santoni_rpm_d.vote_loops;
++	out[7] = santoni_rpm_d.vote_flags;
++	out[8] = santoni_rpm_d.open_stage;
++	out[9] = santoni_rpm_d.open_rs1;
++	out[10] = santoni_rpm_d.open_rs2;
++	out[11] = santoni_rpm_d.map_stage;
++	out[12] = (santoni_rpm_d.map_tbl << 16) | santoni_rpm_d.map_cid;
++	out[13] = (santoni_rpm_d.map_isz << 16) | santoni_rpm_d.map_fsz;
++}
++
+ static bool
+ santoni_smd_map_channel(void)
+ {
++	santoni_rpm_d.map_stage = 1;
++	santoni_rpm_d.map_tbl = 0;
++	santoni_rpm_d.map_cid = 0;
++	santoni_rpm_d.map_isz = 0;
++	santoni_rpm_d.map_fsz = 0;
+ 	static const struct {
+ 		uint32_t alloc, info, fifo;
+ 	} tbl[SMD_ALLOC_TBL_COUNT] = {
+@@ -3709,6 +3743,11 @@
+ 			    isz != 2u * half || (fsz & 1u) ||
+ 			    fsz > 2u * 8192u || fhalf <= SMD_PACKET_HDR_LEN ||
+ 			    (fhalf & (fhalf - 1u))) {
++				santoni_rpm_d.map_stage = 3;
++				santoni_rpm_d.map_tbl = t;
++				santoni_rpm_d.map_cid = cid;
++				santoni_rpm_d.map_isz = (uint32_t)isz;
++				santoni_rpm_d.map_fsz = (uint32_t)fsz;
+ 				printf("SANTONI RPM: bad info/fifo items for "
+ 				    "cid %u (info %u fifo %u)\n", cid,
+ 				    (unsigned)isz, (unsigned)fsz);
+@@ -3728,6 +3767,11 @@
+ 			    16u * (tbl[t].fifo + cid));
+ 			santoni_smd.fifo_aux = ftoc[3] & ~3u;
+ 			santoni_smd.fifo_off = ftoc[1];
++			santoni_rpm_d.map_stage = 2;
++			santoni_rpm_d.map_tbl = t;
++			santoni_rpm_d.map_cid = cid;
++			santoni_rpm_d.map_isz = (uint32_t)isz;
++			santoni_rpm_d.map_fsz = (uint32_t)fsz;
+ 			printf("SANTONI RPM: channel found (tbl %u cid %u, "
+ 			    "%s, fifo %u aux=%#x off=%#x)\n", t, cid,
+ 			    word ? "word" : "byte", santoni_smd.fifo_size,
+@@ -3735,6 +3779,7 @@
+ 			return true;
+ 		}
+ 	}
++	santoni_rpm_d.map_stage = 4;
+ 	printf("SANTONI RPM: no rpm_requests channel in smem\n");
+ 	return false;
+ }
+@@ -3893,7 +3938,11 @@
+ {
+ 	uint32_t rs;
+ 
++	santoni_rpm_d.open_stage = 1;
++	santoni_rpm_d.open_rs1 = ~0u;
++	santoni_rpm_d.open_rs2 = ~0u;
+ 	if (santoni_smd.open) {
++		santoni_rpm_d.open_stage = 0x10;
+ 		return true;
+ 	}
+ 	if (!santoni_smd.mapped) {
+@@ -3901,6 +3950,7 @@
+ 		santoni_smd.ipc = ml_io_map(APCS1_PHYS, 0x1000);
+ 		santoni_smd.msgram = ml_io_map(RPM_MSGRAM_PHYS, RPM_MSGRAM_SIZE);
+ 		if (!santoni_smd.smem || !santoni_smd.ipc || !santoni_smd.msgram) {
++			santoni_rpm_d.open_stage = 2;
+ 			printf("SANTONI RPM: MMIO mapping failed\n");
+ 			return false;
+ 		}
+@@ -3918,10 +3968,12 @@
+ 			    1u << (200u % 32u);
+ 		}
+ 		if (!santoni_smd_map_channel()) {
++			santoni_rpm_d.open_stage = 3;
+ 			return false;
+ 		}
+ 		santoni_smd.mapped = true;
+ 	}
++	santoni_rpm_d.open_stage = 4;
+ 
+ 	/* Linux qcom_smd_channel_reset + qcom_smd_channel_open, polled. */
+ 	santoni_smd.rx_remaining = santoni_smd.rx_received = 0;
+@@ -3946,7 +3998,9 @@
+ 		}
+ 		delay(1000);
+ 	}
++	santoni_rpm_d.open_rs1 = rs;
+ 	if (rs != SMD_OPENING && rs != SMD_OPENED) {
++		santoni_rpm_d.open_stage = 5;
+ 		printf("SANTONI RPM: remote never opened (state %u)\n", rs);
+ 		return false;
+ 	}
+@@ -3960,11 +4014,14 @@
+ 		}
+ 		delay(1000);
+ 	}
++	santoni_rpm_d.open_rs2 = rs;
+ 	if (rs != SMD_OPENED) {
++		santoni_rpm_d.open_stage = 6;
+ 		printf("SANTONI RPM: remote never finished open (state %u)\n", rs);
+ 		return false;
+ 	}
+ 	santoni_smd.open = true;
++	santoni_rpm_d.open_stage = 7;
+ 	printf("SANTONI RPM: channel open\n");
+ 	return true;
+ }
+@@ -4362,13 +4419,25 @@
+ santoni_rpm_kvp_vote(uint32_t set, uint32_t rsc_type, uint32_t rsc_id,
+     const uint32_t *pairs, uint32_t npairs, const char *tag)
+ {
++	santoni_rpm_d.vote_stage = 1;
++	santoni_rpm_d.vote_id = 0;
++	santoni_rpm_d.vote_rx_remaining = 0;
++	santoni_rpm_d.vote_resp_len = 0;
++	santoni_rpm_d.vote_ack = 0;
++	santoni_rpm_d.vote_err = 0;
++	santoni_rpm_d.vote_loops = 0;
++	santoni_rpm_d.vote_flags = 0;
+ 	if (!pairs || !tag || !npairs || npairs > 8u || (set & ~1u)) {
+ 		return false;
+ 	}
++	santoni_rpm_d.vote_stage = 2;
+ 	if (!santoni_smd_open_channel()) {
++		santoni_rpm_d.vote_stage = 3;
+ 		return false;
+ 	}
++	santoni_rpm_d.vote_stage = 4;
+ 	uint32_t id = ++santoni_smd.msg_id;
++	santoni_rpm_d.vote_id = id;
+ 	uint32_t data_len = npairs * 12u;
+ 	uint32_t msg[2u + 5u + 3u * 8u];
+ 	uint32_t n = 0;
+@@ -4390,12 +4459,21 @@
+ 		if (!santoni_smd.resp_ready) break;
+ 		santoni_smd.resp_ready = false;
+ 	}
+-	if (santoni_smd.rx_remaining) return false;
++	santoni_rpm_d.vote_rx_remaining = santoni_smd.rx_remaining;
++	santoni_rpm_d.vote_flags = (santoni_smd.mapped ? 1u : 0u) |
++	    (santoni_smd.word ? 2u : 0u) | (santoni_smd.open ? 4u : 0u);
++	if (santoni_smd.rx_remaining) {
++		santoni_rpm_d.vote_stage = 5;
++		return false;
++	}
+ 	santoni_smd.resp_ready = false;
+ 	if (!santoni_smd_send(msg, n * 4u)) {
++		santoni_rpm_d.vote_stage = 6;
+ 		return false;
+ 	}
++	santoni_rpm_d.vote_stage = 7;
+ 	for (int ms = 0; ms < 3000; ms += 10) {
++		santoni_rpm_d.vote_loops++;
+ 		(void)santoni_smd_rx_drain();
+ 		if (santoni_smd.resp_ready) {
+ 			bool acked = false, err = false, seen_id = false;
+@@ -4449,10 +4527,15 @@
+ 					if (bad) acked = false;
+ 				}
+ 			}
++			santoni_rpm_d.vote_resp_len = santoni_smd.resp_len;
++			santoni_rpm_d.vote_ack = acked ? 1u : 0u;
++			santoni_rpm_d.vote_err = err ? 1u : 0u;
+ 			if (acked && !err) {
++				santoni_rpm_d.vote_stage = 9;
+ 				printf("SANTONI RPM: %s: ok\n", tag);
+ 				return true;
+ 			}
++			santoni_rpm_d.vote_stage = 8;
+ 			santoni_smd.resp_ready = false;
+ 		}
+ 		delay(10000);
+--- a/bsd/dev/santoni_gpu.c
++++ b/bsd/dev/santoni_gpu.c
+@@ -36,6 +36,7 @@
+ extern boolean_t ml_set_interrupts_enabled(boolean_t);
+ extern bool santoni_rpm_kvp_vote(uint32_t, uint32_t, uint32_t,
+     const uint32_t *, uint32_t, const char *);
++extern void santoni_rpm_diag_get(uint32_t *);
+ /* XNU exports this C ABI but omits its declaration from BSD's thread.h view. */
+ extern void thread_terminate_self(void);
+ void santoni_gpu_start(void);
+@@ -57,6 +58,40 @@
+     0x01859000,0x0185b000,0x01845000,0x01812000,0x01c00000,0x01c40000
+ };
+ 
++static bool sgpu_vote(const char *name, uint32_t set, uint32_t type,
++    uint32_t id, const uint32_t *pairs, uint32_t npairs, const char *tag)
++{
++    bool ok = santoni_rpm_kvp_vote(set, type, id, pairs, npairs, tag);
++    uint32_t d[14];
++    santoni_rpm_diag_get(d);
++    printf("SANTONI GPU: RPM %s ok=%u vote=%x/%x rx=%u resp=%u ack=%u err=%u flags=%x open=%x rs=%x/%x map=%x/%x/%x\n",
++        name, ok ? 1u : 0u, d[0], d[1], d[2], d[3], d[4], d[5], d[7],
++        d[8], d[9], d[10], d[11], d[12], d[13]);
++    return ok;
++}
++
++static bool sgpu_rpm_round(unsigned round, uint32_t *bits)
++{
++    static const uint32_t s2[] = {0x6e657773u, 1u, 0x6c766c76u, 384u};
++    static const uint32_t bimc[] = {0x007a484bu, 0x7fffffffu};
++    static const uint32_t pnoc[] = {0x007a484bu, 19200u};
++    static const uint32_t scale[] = {0x62616e45u, 1u};
++    uint32_t b = 0;
++    if (sgpu_vote("S2", 0u, 0x61706d73u, 2u, s2, 2u, "GPU S2 VDD_CX level 384"))
++        b |= 1u;
++    if (sgpu_vote("BIMC", 0u, 0x326b6c63u, 0u, bimc, 1u, "GPU BIMC rate"))
++        b |= 2u;
++    if (sgpu_vote("PNOC", 0u, 0x316b6c63u, 0u, pnoc, 1u, "GPU PNOC rate 19.2MHz"))
++        b |= 4u;
++    if (sgpu_vote("scaleA", 0u, 0x306b6c63u, 2u, scale, 1u, "GPU clk scale active"))
++        b |= 8u;
++    if (sgpu_vote("scaleS", 1u, 0x306b6c63u, 2u, scale, 1u, "GPU clk scale sleep"))
++        b |= 16u;
++    printf("SANTONI GPU: RPM round %u bits=%x\n", round, b);
++    *bits = b;
++    return b == 0x1fu;
++}
++
+ static void __attribute__((noinline)) sgpu_rpm_prereqs(void)
+ {
+     if (sg.rpm_done) return;
+@@ -64,23 +99,13 @@
+     uint32_t rpm_on = 1;
+     (void)PE_parse_boot_argn("santonigpurpm", &rpm_on, sizeof(rpm_on));
+     if (rpm_on) {
+-        static const uint32_t s2[] = {0x6e657773u, 1u, 0x6c766c76u, 384u};
+-        bool s2_ok = santoni_rpm_kvp_vote(0u, 0x61706d73u, 2u, s2, 2u,
+-            "GPU S2 VDD_CX level 384");
+-        static const uint32_t bimc[] = {0x007a484bu, 0x7fffffffu};
+-        bool bimc_ok = santoni_rpm_kvp_vote(0u, 0x326b6c63u, 0u, bimc, 1u,
+-            "GPU BIMC rate");
+-        static const uint32_t pnoc[] = {0x007a484bu, 19200u};
+-        bool pnoc_ok = santoni_rpm_kvp_vote(0u, 0x316b6c63u, 0u, pnoc, 1u,
+-            "GPU PNOC rate 19.2MHz");
+-        static const uint32_t scale[] = {0x62616e45u, 1u};
+-        bool scale_act = santoni_rpm_kvp_vote(0u, 0x306b6c63u, 2u, scale, 1u,
+-            "GPU clk scale active");
+-        bool scale_slp = santoni_rpm_kvp_vote(1u, 0x306b6c63u, 2u, scale, 1u,
+-            "GPU clk scale sleep");
+-        printf("SANTONI GPU: RPM prerequisites S2=%u BIMC=%u PNOC=%u scale=%u/%u\n",
+-            s2_ok ? 1u : 0u, bimc_ok ? 1u : 0u, pnoc_ok ? 1u : 0u,
+-            scale_act ? 1u : 0u, scale_slp ? 1u : 0u);
++        uint32_t bits = 0;
++        if (!sgpu_rpm_round(1u, &bits)) {
++            printf("SANTONI GPU: RPM retry after channel settle\n");
++            delay(5 * 1000 * 1000);
++            (void)sgpu_rpm_round(2u, &bits);
++        }
++        printf("SANTONI GPU: RPM prerequisites bits=%x\n", bits);
+     } else {
+         printf("SANTONI GPU: RPM prerequisites skipped (santonigpurpm=0)\n");
+     }
