@@ -1,0 +1,231 @@
+Subject: [PATCH 0294] olive: trace SMD send/ring state in GPU RPM diagnostics
+
+Kernel41 showed the first two RPM votes sent successfully and timed out
+without an RX reply, while every later vote failed in santoni_smd_send
+before transmitting (stage 6).  Extend the GPU-trace diagnostic record
+with the send failure reason, TX/RX ring head/tail/state/flags, buffer
+length and the mapped SMEM/MSGRAM offsets of info and FIFO regions.
+
+Diagnostic patch; host tests are not hardware proof.
+
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -3665,14 +3665,41 @@
+ 	uint32_t vote_ack, vote_err, vote_loops, vote_flags;
+ 	uint32_t open_stage, open_rs1, open_rs2;
+ 	uint32_t map_stage, map_tbl, map_cid, map_isz, map_fsz;
++	uint32_t send_why, send_head, send_tail, send_tlen;
++	uint32_t rx_why, rx_head, rx_tail, rx_avail, rx_state, rx_flags;
++	uint32_t tx_head, tx_tail, tx_state, tx_flags;
++	uint32_t txinfo_off, rxinfo_off, txfifo_off, rxfifo_off;
+ };
+ 
+ static struct santoni_rpm_diag santoni_rpm_d;
+ 
++static uint32_t
++santoni_diag_off(vm_offset_t p)
++{
++	if (!p) return 0xffffffffu;
++	if (santoni_smd.msgram && p >= santoni_smd.msgram &&
++	    p < santoni_smd.msgram + RPM_MSGRAM_SIZE)
++		return 0x10000000u | (uint32_t)(p - santoni_smd.msgram);
++	if (santoni_smd.smem && p >= santoni_smd.smem &&
++	    p < santoni_smd.smem + SMEM_MAP_SIZE)
++		return 0x20000000u | (uint32_t)(p - santoni_smd.smem);
++	return (uint32_t)p;
++}
++
+ void
+ santoni_rpm_diag_get(uint32_t *out)
+ {
+ 	if (!out) return;
++	if (santoni_smd.txinfo) {
++		santoni_rpm_d.tx_head = smd_read32(santoni_smd.txinfo, INFO_HEAD);
++		santoni_rpm_d.tx_tail = smd_read32(santoni_smd.txinfo, INFO_TAIL);
++		santoni_rpm_d.tx_state = smd_read32(santoni_smd.txinfo, INFO_STATE);
++		santoni_rpm_d.tx_flags =
++		    (smd_read32(santoni_smd.txinfo, FLAG_OFF(FLAG_FHEAD)) & 0xffu) |
++		    ((smd_read32(santoni_smd.txinfo, FLAG_OFF(FLAG_FTAIL)) & 0xffu) << 8) |
++		    ((smd_read32(santoni_smd.txinfo, FLAG_OFF(FLAG_FSTATE)) & 0xffu) << 16) |
++		    ((smd_read32(santoni_smd.txinfo, FLAG_OFF(FLAG_FBLOCKREADINTR)) & 0xffu) << 24);
++	}
+ 	out[0] = santoni_rpm_d.vote_stage;
+ 	out[1] = santoni_rpm_d.vote_id;
+ 	out[2] = santoni_rpm_d.vote_rx_remaining;
+@@ -3687,6 +3714,27 @@
+ 	out[11] = santoni_rpm_d.map_stage;
+ 	out[12] = (santoni_rpm_d.map_tbl << 16) | santoni_rpm_d.map_cid;
+ 	out[13] = (santoni_rpm_d.map_isz << 16) | santoni_rpm_d.map_fsz;
++	out[14] = (santoni_rpm_d.send_why << 24) |
++	    (santoni_rpm_d.send_head & 0xffffu) |
++	    ((santoni_rpm_d.send_tail & 0xffu) << 16);
++	out[15] = santoni_rpm_d.send_tlen;
++	out[16] = (santoni_rpm_d.tx_head & 0xffffu) |
++	    ((santoni_rpm_d.tx_tail & 0xffffu) << 16);
++	out[17] = (santoni_rpm_d.tx_state & 0xffu) |
++	    (santoni_rpm_d.tx_flags << 8);
++	out[18] = (santoni_rpm_d.rx_why << 24) |
++	    (santoni_rpm_d.rx_head & 0xffffu) |
++	    ((santoni_rpm_d.rx_tail & 0xffu) << 16);
++	out[19] = (santoni_rpm_d.rx_avail & 0xffffu) |
++	    ((santoni_rpm_d.rx_state & 0xffu) << 16) |
++	    ((santoni_rpm_d.rx_flags & 0xffu) << 24);
++	out[20] = santoni_rpm_d.txinfo_off;
++	out[21] = santoni_rpm_d.rxinfo_off;
++	out[22] = santoni_rpm_d.txfifo_off;
++	out[23] = santoni_rpm_d.rxfifo_off;
++	out[24] = (uint32_t)santoni_smd.fifo_size;
++	out[25] = (santoni_smd.word ? 1u : 0u) |
++	    (santoni_smd.open ? 2u : 0u) | (santoni_smd.mapped ? 4u : 0u);
+ }
+ 
+ static bool
+@@ -3759,6 +3807,10 @@
+ 			santoni_smd.fifo_size = fhalf;
+ 			santoni_smd.txfifo = fifo;
+ 			santoni_smd.rxfifo = fifo + santoni_smd.fifo_size;
++			santoni_rpm_d.txinfo_off = santoni_diag_off(info);
++			santoni_rpm_d.rxinfo_off = santoni_diag_off(info + INFO_HALF);
++			santoni_rpm_d.txfifo_off = santoni_diag_off(santoni_smd.txfifo);
++			santoni_rpm_d.rxfifo_off = santoni_diag_off(santoni_smd.rxfifo);
+ 			/* Remember the raw toc entry: if the vote gets no
+ 			 * answer we retry once with the fifo relative to
+ 			 * the msg-ram base instead of the aux base. */
+@@ -3849,20 +3901,37 @@
+ static bool
+ santoni_smd_rx_drain(void)
+ {
++	santoni_rpm_d.rx_why = 1;
+ 	if (!santoni_smd.rxinfo || !santoni_smd.rxfifo ||
+ 	    santoni_smd.fifo_size <= SMD_PACKET_HDR_LEN) return false;
+ 	uint32_t mask = santoni_smd.fifo_size - 1u;
+ 	uint32_t head = smd_read32(santoni_smd.rxinfo, INFO_HEAD);
+ 	uint32_t tail = smd_read32(santoni_smd.rxinfo, INFO_TAIL);
++	santoni_rpm_d.rx_head = head;
++	santoni_rpm_d.rx_tail = tail;
++	santoni_rpm_d.rx_state = smd_read32(santoni_smd.rxinfo, INFO_STATE);
++	santoni_rpm_d.rx_flags =
++	    (smd_read_flag(santoni_smd.rxinfo, FLAG_FHEAD) ? 1u : 0u) |
++	    (smd_read_flag(santoni_smd.rxinfo, FLAG_FTAIL) ? 2u : 0u) |
++	    (smd_read_flag(santoni_smd.rxinfo, FLAG_FSTATE) ? 4u : 0u) |
++	    (smd_read_flag(santoni_smd.rxinfo, FLAG_FBLOCKREADINTR) ? 8u : 0u);
+ 	if (head > mask || tail > mask ||
+-	    (santoni_smd.word && ((head | tail) & 3u))) return false;
++	    (santoni_smd.word && ((head | tail) & 3u))) {
++		santoni_rpm_d.rx_why = 2;
++		return false;
++	}
+ 	uint32_t avail = (head - tail) & mask;
++	santoni_rpm_d.rx_avail = avail;
++	santoni_rpm_d.rx_why = 0;
+ 
+ 	if (smd_read_flag(santoni_smd.rxinfo, FLAG_FSTATE)) {
+ 		smd_write_flag(santoni_smd.rxinfo, FLAG_FSTATE, 0);
+ 	}
+ 	if (!santoni_smd.rx_remaining) {
+-		if (avail < SMD_PACKET_HDR_LEN) return false;
++		if (avail < SMD_PACKET_HDR_LEN) {
++			santoni_rpm_d.rx_why = 3;
++			return false;
++		}
+ 		uint32_t pktlen = 0;
+ 		santoni_smd_fifo_read(tail, &pktlen, 4);
+ 		tail = (tail + SMD_PACKET_HDR_LEN) & mask;
+@@ -3872,6 +3941,7 @@
+ 		if (!smd_read_flag(santoni_smd.rxinfo, FLAG_FBLOCKREADINTR))
+ 			santoni_smd_kick();
+ 		if (santoni_smd.word && (pktlen & 3u)) {
++			santoni_rpm_d.rx_why = 4;
+ 			santoni_smd.open = false; /* invalid word-mode wire length */
+ 			return false;
+ 		}
+@@ -3880,13 +3950,19 @@
+ 		santoni_smd.rx_discard = pktlen > sizeof(santoni_smd.resp);
+ 		santoni_smd.resp_len = 0;
+ 		santoni_smd.resp_ready = false;
+-		if (!pktlen) return false;
++		if (!pktlen) {
++			santoni_rpm_d.rx_why = 5;
++			return false;
++		}
+ 		avail -= SMD_PACKET_HDR_LEN;
+ 	}
+ 	uint32_t take = avail < santoni_smd.rx_remaining ?
+ 	    avail : santoni_smd.rx_remaining;
+ 	if (santoni_smd.word) take &= ~3u;
+-	if (!take) return false;
++	if (!take) {
++		santoni_rpm_d.rx_why = 6;
++		return false;
++	}
+ 	if (!santoni_smd.rx_discard)
+ 		santoni_smd_fifo_read(tail, santoni_smd.resp +
+ 		    santoni_smd.rx_received, take);
+@@ -3898,27 +3974,39 @@
+ 	if (!smd_read_flag(santoni_smd.rxinfo, FLAG_FBLOCKREADINTR)) {
+ 		santoni_smd_kick();
+ 	}
+-	if (santoni_smd.rx_remaining || santoni_smd.rx_discard) return false;
++	if (santoni_smd.rx_remaining || santoni_smd.rx_discard) {
++		santoni_rpm_d.rx_why = 7;
++		return false;
++	}
+ 	santoni_smd.resp_len = santoni_smd.rx_received;
+ 	santoni_smd.resp_ready = true;
++	santoni_rpm_d.rx_why = 8;
+ 	return true;
+ }
+ 
+ static bool
+ santoni_smd_send(const void *data, uint32_t len)
+ {
++	santoni_rpm_d.send_why = 1;
+ 	if (!data || !len || !santoni_smd.txinfo || !santoni_smd.txfifo ||
+ 	    santoni_smd.fifo_size <= SMD_PACKET_HDR_LEN ||
+ 	    len >= santoni_smd.fifo_size - SMD_PACKET_HDR_LEN ||
+ 	    (santoni_smd.word && (len & 3u))) return false;
+ 	uint32_t mask = santoni_smd.fifo_size - 1u;
+ 	uint32_t tlen = SMD_PACKET_HDR_LEN + len;
++	santoni_rpm_d.send_tlen = tlen;
+ 	uint32_t head = smd_read32(santoni_smd.txinfo, INFO_HEAD);
+ 	uint32_t tail = smd_read32(santoni_smd.txinfo, INFO_TAIL);
++	santoni_rpm_d.send_head = head;
++	santoni_rpm_d.send_tail = tail;
+ 	if (head > mask || tail > mask ||
+-	    (santoni_smd.word && ((head | tail) & 3u))) return false;
++	    (santoni_smd.word && ((head | tail) & 3u))) {
++		santoni_rpm_d.send_why = 2;
++		return false;
++	}
+ 	uint32_t avail = mask - ((head - tail) & mask);
+ 	if (tlen >= santoni_smd.fifo_size || avail < tlen) {
++		santoni_rpm_d.send_why = 3;
+ 		printf("SANTONI RPM: tx fifo full (head %u tail %u)\n", head, tail);
+ 		return false;
+ 	}
+@@ -3930,6 +4018,7 @@
+ 	    (head + tlen) & mask);
+ 	smd_write_flag(santoni_smd.txinfo, FLAG_FHEAD, 1);
+ 	santoni_smd_kick();
++	santoni_rpm_d.send_why = 0;
+ 	return true;
+ }
+ 
+--- a/bsd/dev/santoni_gpu.c
++++ b/bsd/dev/santoni_gpu.c
+@@ -62,11 +62,14 @@
+     uint32_t id, const uint32_t *pairs, uint32_t npairs, const char *tag)
+ {
+     bool ok = santoni_rpm_kvp_vote(set, type, id, pairs, npairs, tag);
+-    uint32_t d[14];
++    uint32_t d[26];
+     santoni_rpm_diag_get(d);
+     printf("SANTONI GPU: RPM %s ok=%u vote=%x/%x rx=%u resp=%u ack=%u err=%u flags=%x open=%x rs=%x/%x map=%x/%x/%x\n",
+         name, ok ? 1u : 0u, d[0], d[1], d[2], d[3], d[4], d[5], d[7],
+         d[8], d[9], d[10], d[11], d[12], d[13]);
++    printf("SANTONI GPU: RPMX %s send=%x tlen=%u txht=%x txst=%x rx=%x rxa=%x off=%x/%x/%x/%x fsz=%x fl=%x\n",
++        name, d[14], d[15], d[16], d[17], d[18], d[19],
++        d[20], d[21], d[22], d[23], d[24], d[25]);
+     return ok;
+ }
+ 
