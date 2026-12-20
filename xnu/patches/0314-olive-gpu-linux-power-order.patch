@@ -1,0 +1,163 @@
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -542,18 +542,22 @@
+      * GX power-up (Linux gdsc_enable() enables CX's core clock first). The old
+      * XO / 1 root with CBCR=0x6ff1 and branch off during GX power-up left the
+      * first GPU read aborting in sgpu_io_read32(). */
++    /* Linux gdsc_enable() for CX first sets RETAIN_PERIPH (bit13) and
++     * RETAIN_MEM (bit14) on gcc_oxili_gfx3d_clk, then clears SW_COLLAPSE.
++     * Do the same here instead of setting retention after CX is powered.
++     * Linux GCC probe also clears the OXILI_GFX3D_CBCR sleep-cycle nibble. */
++    if (!change(p, SG_CC, 0x20, 0xf0u | BIT(13) | BIT(14), BIT(13) | BIT(14)))
++        return false;
+     if (!change(p, SG_MISC, 0xc, 1, 0)) return false;
+     wait_us(p, 2);
++    /* Clear HW_CONTROL (bit1) and SW_OVERRIDE (bit2) like gdsc_probe does;
++     * inherited values are already clear, but do not rely on that. */
+     const uint32_t waits = 0x00fff000u;
+-    if (!change(p, SG_CC, CC_CX, waits | 1u, 0x00282000u)) return false;
++    if (!change(p, SG_CC, CC_CX, waits | BIT(1) | BIT(2) | 1u, 0x00282000u)) return false;
+     wait_us(p, 2);
+     if (!poll(p, SG_CC, CC_CX, BIT(31), BIT(31), 10000)) return false;
+     trace(p, "GCC CX PWR_ON; root RCG next", read32(p, SG_CC, CC_CX),
+         command, read32(p, SG_CC, CC_CFG));
+-    /* Linux GCC probe clears the OXILI_GFX3D_CBCR sleep-cycle nibble
+-     * (bits 4..7) while preserving retention bits 13/14. */
+-    if (!change(p, SG_CC, 0x20, 0xf0u | BIT(13) | BIT(14), BIT(13) | BIT(14)))
+-        return false;
+     /* Linux rcg set_rate: force-enable the root for the update, program
+      * CFG_RCGR SRC_SEL=GPLL0 DIV=2 (0x103), then clear force-enable. */
+     if (!change(p, SG_CC, CC_CMD, 2, 2) ||
+@@ -562,7 +566,7 @@
+     trace(p, "GCC root RCG ready; GX next", read32(p, SG_CC, CC_CMD),
+         read32(p, SG_CC, CC_CFG), read32(p, SG_CC, CC_GX));
+     p->gx_touched = true; /* even a failed/partial GX enable may leave an unknown engine */
+-    if (!change(p, SG_CC, CC_GX, waits | 1u, 0x00285000u)) return false;
++    if (!change(p, SG_CC, CC_GX, waits | BIT(1) | BIT(2) | 1u, 0x00285000u)) return false;
+     wait_us(p, 2);
+     if (!poll(p, SG_CC, CC_GX, BIT(31), BIT(31), 10000)) return false;
+     wait_us(p, 1000);
+@@ -879,28 +883,47 @@
+     return false;
+ }
+ 
++/* A50x (ONE SP) HWCG values, not the A530 multi-SP table. */
++static const uint32_t sgpu_a505_hwcg[][2] = {
++    {0x1a0,0x02222222},{0x1b0,0x02222220},{0x1c0,0xf3cf},{0x1d0,0x80},
++    {0x128,0x22222222},{0x138,0x22222222},{0x148,0x2222},
++    {0x2c0,0x77777777},{0x2d0,0x77777777},{0x2e0,0x7777},
++    {0x290,0x11111111},{0x2a0,0x11111111},{0x2b0,0x1111},
++    {0x16c,0x22222222},{0x170,0x22222222},{0x174,0x222222},
++    {0x168,0x22222222},{0x178,0xfffff4},{0x17c,2},
++    {0x1e0,0x22222222},{0x1f0,0x222222},{0x208,0x22220},
++    {0x228,0x5522222},{0x22c,0x505555},{0x218,0x4040404},
++    {0x200,0x7444044},{0x230,2},{0x204,0x10011},
++    {0x18c,0x4222222},{0x180,0x2222222},{0x244,0x2222},
++    {0x190,0},{0x188,0x4104004},{0x240,0},{0x198,0},
++    {0x194,0x4000},{0x184,0x200},{0x248,0x2222}
++};
++
++/* First GPU register touch mirrors Linux adreno_a5xx.c
++ * a5xx_regulator_enable(): halt SP input, program A505 HWCG, release SP
++ * input.  Uses plain writes like the vendor driver (no readback policy
++ * check) and runs before the first RBBM_STATUS read. */
++static bool __attribute__((noinline)) sgpu_a505_early_resume(struct probe *p)
++{
++    write32(p, SG_GPU, SG_CLOCK_CNTL, 0x55);
++    for (unsigned i = 0; i < COUNT(sgpu_a505_hwcg); i++)
++        write32(p, SG_GPU, sgpu_a505_hwcg[i][0], sgpu_a505_hwcg[i][1]);
++    write32(p, SG_GPU, SG_CLOCK_CNTL, 0xaaa8aa00u);
++    write32(p, SG_GPU, SG_ISDB_CNT, 0x182u);
++    uint32_t old = read32(p, SG_GPU, SG_CLOCK_CNTL);
++    write32(p, SG_GPU, SG_CLOCK_CNTL, old & ~SG_SP_INPUT_CLOCK_MASK);
++    p->gpu_resume_touched = true;
++    return true;
++}
++
+ static bool __attribute__((noinline)) sgpu_a505_resume(struct probe *p)
+ {
+     p->gpu_resumed = false;
+     p->gpu_resume_touched = true;
+     /* A50x regulator path: halt SP input before changing HWCG, then release it. */
+     if (!checked_write32(p, SG_GPU, SG_CLOCK_CNTL, ~0u, 0x55)) return false;
+-    /* A50x (ONE SP) HWCG values, not the A530 multi-SP table. */
+-    static const uint32_t hwcg[][2] = {
+-        {0x1a0,0x02222222},{0x1b0,0x02222220},{0x1c0,0xf3cf},{0x1d0,0x80},
+-        {0x128,0x22222222},{0x138,0x22222222},{0x148,0x2222},
+-        {0x2c0,0x77777777},{0x2d0,0x77777777},{0x2e0,0x7777},
+-        {0x290,0x11111111},{0x2a0,0x11111111},{0x2b0,0x1111},
+-        {0x16c,0x22222222},{0x170,0x22222222},{0x174,0x222222},
+-        {0x168,0x22222222},{0x178,0xfffff4},{0x17c,2},
+-        {0x1e0,0x22222222},{0x1f0,0x222222},{0x208,0x22220},
+-        {0x228,0x5522222},{0x22c,0x505555},{0x218,0x4040404},
+-        {0x200,0x7444044},{0x230,2},{0x204,0x10011},
+-        {0x18c,0x4222222},{0x180,0x2222222},{0x244,0x2222},
+-        {0x190,0},{0x188,0x4104004},{0x240,0},{0x198,0},
+-        {0x194,0x4000},{0x184,0x200},{0x248,0x2222}
+-    };
+-    for (unsigned i = 0; i < COUNT(hwcg); i++) write32(p, SG_GPU, hwcg[i][0], hwcg[i][1]);
++    for (unsigned i = 0; i < COUNT(sgpu_a505_hwcg); i++)
++        write32(p, SG_GPU, sgpu_a505_hwcg[i][0], sgpu_a505_hwcg[i][1]);
+     /* Keep the vendor HWCG policy write, then ISDB, then its distinct RMW
+      * release. Policy request is not a specified whole-word echo contract. */
+     write32(p, SG_GPU, SG_CLOCK_CNTL, 0xaaa8aa00u);
+@@ -1344,6 +1367,7 @@
+     trace(p, "before powered GPU read", 0x01c00000, 0x40000, mode);
+     if (!ops->map(ops->ctx, SG_GPU, 0x01c00000, 0x40000)) { report->error = SG_NO_MAP; goto done; }
+     p->gpu_live = true;
++    (void)sgpu_a505_early_resume(p);
+     uint32_t rbbm = read32(p, SG_GPU, SG_STATUS);
+     trace(p, "GPU RBBM status initial", rbbm, 0, 0);
+     report->status = rbbm;
+--- a/bsd/dev/santoni_gpu.c
++++ b/bsd/dev/santoni_gpu.c
+@@ -89,24 +89,23 @@
+ 
+ static bool sgpu_rpm_round(unsigned round, uint32_t *bits)
+ {
+-    static const uint32_t s2[] = {0x6e657773u, 1u, 0x6c766c76u, 384u};
+-    static const uint32_t s7[] = {0x6e657773u, 1u, 0x6c766c76u, 384u};
++    /* Match SDM439 Linux recovery: pm8953_s2_level sits at NOM (256),
++     * KGSL does not vote s7_level, and the RPM has no BIMC_GPU clk2 id2
++     * resource (that request fails with "resource does not exist"). */
++    static const uint32_t s2[] = {0x6e657773u, 1u, 0x6c766c76u, 256u};
+     static const uint32_t bimc[] = {0x007a484bu, 0x7fffffffu};
+     static const uint32_t bimc_slp[] = {0x007a484bu, 200000u};
+     static const uint32_t pnoc[] = {0x007a484bu, 100000u};
+     static const uint32_t snoc[] = {0x007a484bu, 200000u};
+     static const uint32_t sysmmnoc[] = {0x007a484bu, 200000u};
+-    static const uint32_t bimc_gpu[] = {0x007a484bu, 400000u};
+     static const uint32_t scale[] = {0x62616e45u, 1u};
+     uint32_t b = 0;
+-    /* Linux rpm-smd-regulator qcom,set=3 programs S2/S7 in both the
+-     * active and sleep sets; do the same instead of active-only votes. */
+-    if (sgpu_vote_both("S2", 0x61706d73u, 2u, s2, 2u, "GPU S2 VDD_CX level 384"))
++    /* Linux rpm-smd-regulator qcom,set=3 programs S2 in both the active and
++     * sleep sets. */
++    if (sgpu_vote_both("S2", 0x61706d73u, 2u, s2, 2u, "GPU S2 VDD_CX level 256"))
+         b |= 1u;
+-    if (sgpu_vote_both("S7", 0x61706d73u, 7u, s7, 2u, "GPU S7 VDD_MX level 384"))
+-        b |= 2u;
+     /* SDM439 Linux recovery keeps PNOC/SNOC/BIMC active.  Match those
+-     * rates and include the GPU BIMC clock port (clk2 id2). */
++     * rates; there is no RPM BIMC_GPU vote on this SoC. */
+     if (sgpu_vote("BIMC", 0u, 0x326b6c63u, 0u, bimc, 1u, "GPU BIMC active rate"))
+         b |= 4u;
+     if (sgpu_vote("BIMC", 1u, 0x326b6c63u, 0u, bimc_slp, 1u, "GPU BIMC sleep rate"))
+@@ -117,15 +116,13 @@
+         b |= 32u;
+     if (sgpu_vote_both("SYSMMN", 0x316b6c63u, 2u, sysmmnoc, 1u, "GPU SYSMMNOC 200MHz"))
+         b |= 64u;
+-    if (sgpu_vote_both("BIMCGP", 0x326b6c63u, 2u, bimc_gpu, 1u, "GPU BIMC_GPU 400MHz"))
+-        b |= 128u;
+     if (sgpu_vote("scaleA", 0u, 0x306b6c63u, 2u, scale, 1u, "GPU clk scale active"))
+         b |= 256u;
+     if (sgpu_vote("scaleS", 1u, 0x306b6c63u, 2u, scale, 1u, "GPU clk scale sleep"))
+         b |= 512u;
+     printf("SANTONI GPU: RPM round %u bits=%x\n", round, b);
+     *bits = b;
+-    return b == 0x1ffu;
++    return b == 0x37du;
+ }
+ 
+ static void __attribute__((noinline)) sgpu_rpm_prereqs(void)
