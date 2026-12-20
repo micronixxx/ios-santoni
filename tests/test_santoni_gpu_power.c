@@ -137,11 +137,11 @@ int main(void)
         destroy(&m.base); cases++;
     }
     const struct site writes[] = {
-        {SG_CC, 0, 2, 2}, {SG_CC, 4, 0x371f, 1}, {SG_MISC, 0xc, 1, 0},
-        {SG_CC, 0x44, 0x00fff001, 0x00282000}, {SG_CC, 0x20, 0x6000, 0x6000},
+        {SG_MISC, 0xc, 1, 0}, {SG_CC, 0x44, 0x00fff001, 0x00282000},
+        {SG_CC, 0x20, 0x6000, 0x6000}, {SG_CC, 0, 2, 2}, {SG_CC, 4, 0x371f, 1},
         {SG_CC, 0x1c, 0x00fff001, 0x00285000}, {SG_VOTE, 0xc, 0xe, 0xe},
-        {SG_CC, 0x20, 1, 1}, {SG_CC, 0x28, 1, 1}, {SG_CC, 0x30, 1, 1},
-        {SG_CC, 0x34, 1, 1}, {SG_CC, 0x40, 1, 1}, {SG_CC, 0x4c, 1, 1}
+        {SG_CC, 0x4c, 1, 1}, {SG_CC, 0x40, 1, 1}, {SG_CC, 0x30, 1, 1},
+        {SG_CC, 0x34, 1, 1}, {SG_CC, 0x28, 1, 1}, {SG_CC, 0x20, 1, 1}
     };
     for (unsigned i = 0; i < sizeof(writes) / sizeof(writes[0]); i++) {
         struct failure_model m; failure_init(&m, &r);
@@ -183,7 +183,7 @@ int main(void)
     for (enum failure_mode mode = FM_DEFERRED_CFG; mode <= FM_COLLAPSE_BIT; mode++) {
         struct failure_model m; failure_init(&m, &r);
         m.mode = mode; m.armed = true;
-        m.site = writes[mode <= FM_ALIASED_CFG ? 1 : 3];
+        m.site = writes[mode <= FM_ALIASED_CFG ? 4 : 1];
         struct sgpu_ops io = failure_ops(&m);
         assert(!sgpu_probe(&io, 3, fw, sizeof(fw), &r));
         assert_power_exit(&m, &r);

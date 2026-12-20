@@ -1,0 +1,60 @@
+Subject: [PATCH 0291] olive: power CX before enabling the GFX3D root clock
+
+sgpu_power() configured and force-enabled GFX3D_CMD_RCGR before turning
+on the CX GDSC.  The root RCG and the GFX3D branch gates are in the CX
+domain, so the CX GDSC transition can reset that clock configuration.
+The first GPU register read then raised a synchronous external abort
+(fault_code=0x10, ESR 0x96000210) in sgpu_io_read32() at SG_GPU+0xc000,
+panic'ing both kernel37 and kernel38 right after "before powered GPU
+read".
+
+Follow the vendor clock/GDSC order from msm-4.19 clock-gcc-8952.c and
+gdsc.c: enable the CX GDSC, set GFX3D retain-memory/peripheral bits as
+CX gdsc_enable() does, then enable/configure the root RCG, then the GX
+GDSC.  Enable the six GPU branches in the reverse DTS order KGSL uses
+(alwayson, rbbmtimer, alt mem, mem, iface, core), keeping the APSS_TCU
+vote before BIMC_GFX.  No register values, addresses, or safety gates
+change.
+
+diff --git a/bsd/dev/santoni_gpu_core.c b/bsd/dev/santoni_gpu_core.c
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -498,7 +498,10 @@
+ 
+ static bool __attribute__((noinline)) sgpu_power(struct probe *p)
+ {
+-    static const uint32_t branches[] = {0x20, 0x28, 0x30, 0x34, 0x40, 0x4c};
++    /* Clocks are enabled in the vendor KGSL order: always-on, timer, bus,
++     * BIMC, AHB, then GFX3D core. The BIMC_GFX branch depends on the APSS_TCU
++     * vote, which is established before any branch is enabled. */
++    static const uint32_t branches[] = {0x4c, 0x40, 0x30, 0x34, 0x28, 0x20};
+     uint32_t cx = read32(p, SG_CC, CC_CX), gx = read32(p, SG_CC, CC_GX);
+     trace(p, "GCC inherited CX/GX/CFG", cx, gx, read32(p, SG_CC, CC_CFG));
+     if ((cx | gx) & (BIT(1) | BIT(2))) {
+@@ -533,16 +536,22 @@
+         sgpu_failure(p, SG_FAIL_OWNER, SG_CC, 0x20, 1, 0, gfx, 0, gfx, 0, 0);
+         return false;
+     }
+-    /* Keep the root enabled through GDSC transitions. XO / 1, no PLL/voltage writes. */
+-    if (!change(p, SG_CC, CC_CMD, 2, 2) ||
+-        !poll(p, SG_CC, CC_CMD, BIT(31), 0, 10000) ||
+-        !change(p, SG_CC, CC_CFG, CC_CFG_MASK, 1) || !update_rcg(p)) return false;
++    /* The root RCG and GFX3D branches live in the CX power domain. Power CX
++     * first (vendor regulator order vddcx then vdd), then establish GFX3D
++     * retention as CX's gdsc_enable() does, and only then enable the root RCG.
++     * Enabling the root while CX was collapsed let CX power-up reset discard
++     * the clock configuration; the first GPU read then hit an external abort
++     * in sgpu_io_read32(). XO / 1, no PLL/voltage writes. */
+     if (!change(p, SG_MISC, 0xc, 1, 0)) return false;
+     const uint32_t waits = 0x00fff000u;
+     if (!change(p, SG_CC, CC_CX, waits | 1u, 0x00282000u)) return false;
+     wait_us(p, 2);
+     if (!poll(p, SG_CC, CC_CX, BIT(31), BIT(31), 10000)) return false;
+     if (!change(p, SG_CC, 0x20, BIT(13) | BIT(14), BIT(13) | BIT(14))) return false;
++    /* Keep the root enabled through the GX transition. */
++    if (!change(p, SG_CC, CC_CMD, 2, 2) ||
++        !poll(p, SG_CC, CC_CMD, BIT(31), 0, 10000) ||
++        !change(p, SG_CC, CC_CFG, CC_CFG_MASK, 1) || !update_rcg(p)) return false;
+     p->gx_touched = true; /* even a failed/partial GX enable may leave an unknown engine */
+     if (!change(p, SG_CC, CC_GX, waits | 1u, 0x00285000u)) return false;
+     wait_us(p, 2);
