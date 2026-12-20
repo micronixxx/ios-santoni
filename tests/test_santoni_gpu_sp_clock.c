@@ -65,7 +65,7 @@ int main(void)
         assert(r.error==SG_FAULT && r.failure.offset==SG_CLOCK_CNTL && r.failure.mask==~0u);
         assert(r.failure.old==0xaaa82a00u && r.failure.written==0xaaa82a00u && r.failure.want==0xaaa82a00u);
         assert(r.failure.got==(0xaaa82a00u^(1u<<bit)) && !r.restored && !r.memory_retained);
-        assert(!r.gpu_quiescent && r.power_pending==13 && m.base.frees==1);
+        assert(!r.gpu_quiescent && r.power_pending==14 && m.base.frees==1);
         destroy(&m.base); cases++;
     }
     printf("PASS %u SP clock scenarios; captured readback, exact RMW and all 32 final-echo bits\n",cases);

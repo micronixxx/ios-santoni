@@ -72,7 +72,7 @@ int main(void)
         assert(r.g3.completed==(injection==0?2u:0u));
         assert(r.g3.writes==(injection==0?8u:0u));
         assert(r.memory_retained && !r.restored && !r.gpu_quiescent && !r.smmu_restored);
-        assert(r.power_pending==13 && m.base.frees==0 && m.base.reset_count==1);
+        assert(r.power_pending==14 && m.base.frees==0 && m.base.reset_count==1);
         assert(r.error==(injection==0?SG_STOCK_HELD:injection<=1?SG_BAD_SMMU:
             injection==2||injection==8||injection==9?SG_FAULT:injection==3?SG_BAD_MEMORY:
             injection==4||injection==5?SG_COMMAND_TIMEOUT:SG_MARKER_MISMATCH));

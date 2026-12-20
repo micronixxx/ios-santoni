@@ -53,7 +53,7 @@ static bool map(void *ctx, enum sgpu_block b, uint32_t pa, uint32_t n)
     if(b==SG_GPU || b==SG_SMMU) {
         assert((m->regs[SG_CC][0x44/4]&B(31)) && (m->regs[SG_CC][0x1c/4]&B(31)));
         assert(!(m->regs[SG_MISC][3]&1));
-        assert((m->regs[SG_CC][1]&0x371f)==1); /* ALL source bits cleared: actual XO */
+        assert((m->regs[SG_CC][1]&0x371f)==0x103); /* GPLL0 / 2: 400 MHz */
         assert((m->regs[SG_VOTE][3]&14)==14);
         const unsigned br[]={0x20,0x28,0x30,0x34,0x40,0x4c};
         for(unsigned i=0;i<6;i++) assert(!(m->regs[SG_CC][br[i]/4]&B(31)));
@@ -233,7 +233,8 @@ static void write32(void *ctx,enum sgpu_block b,uint32_t off,uint32_t value)
     }
 #endif
     if(b==SG_CC && off==0) {
-        *r=(value&~(1u|B(31))) | ((value&2) ? 0 : B(31));
+        bool root_on = (value&2) || (m->regs[SG_CC][0x20/4]&1);
+        *r=(value&~(1u|B(31))) | (root_on ? 0 : B(31));
         if(m->inject==RCG_TIMEOUT && (value&1)) *r|=1;
     } else if(b==SG_CC && (off==0x44 || off==0x1c)) {
         *r=(value&~B(31)) | ((value&1) ? 0 : B(31));
@@ -330,7 +331,7 @@ static void init(struct model *m,enum injection inject)
         m->sizes[b]=b==SG_GPU ? 0x40000 : b==SG_SMMU ? 0x10000 : 0x1000;
         m->regs[b]=calloc(m->sizes[b],1); assert(m->regs[b]);
     }
-    m->regs[SG_CC][0]=B(31); m->regs[SG_CC][1]=0x20507; /* source bit10 must be cleared */
+    m->regs[SG_CC][0]=B(31); m->regs[SG_CC][1]=0x20507; /* inherited CFG must be restored */
     m->regs[SG_CC][0x1c/4]=0x00282001; m->regs[SG_CC][0x44/4]=0x00282001;
     const unsigned br[]={0x20,0x28,0x30,0x34,0x40,0x4c};
     for(unsigned i=0;i<6;i++) m->regs[SG_CC][br[i]/4]=B(31);
@@ -407,7 +408,7 @@ int main(void)
         if(inject>=BAD_RING_LOW && inject<=BAD_PFP_HIGH)
             assert(!ok && !m.packets && !m.blits && !report.markers && report.smmu_fsr);
 #ifndef SANTONI_GPU_LEGACY_REPORT
-        if(inject==BUSY_GPU) assert(!report.restored && !report.gpu_quiescent && report.power_pending==13);
+        if(inject==BUSY_GPU) assert(!report.restored && !report.gpu_quiescent && report.power_pending==14);
 #endif
         if(inject==BAD_FW || inject==ALLOC_FAIL) assert(!m.maps && !m.writes);
         if(report.restored && m.mapped[SG_CC]) {

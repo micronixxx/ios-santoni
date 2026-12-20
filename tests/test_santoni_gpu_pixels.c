@@ -117,7 +117,7 @@ static struct sgpu_ops pixel_ops(struct pixel_model *m)
 static void retained(const struct pixel_model *m,const struct sgpu_report *r)
 {
     assert(r->stock.held && r->memory_retained && !m->base.frees);
-    assert(!r->restored && !r->gpu_quiescent && !r->smmu_restored && r->power_pending==13);
+    assert(!r->restored && !r->gpu_quiescent && !r->smmu_restored && r->power_pending==14);
     assert(m->base.reset_count==1 && !r->rollback_failure.kind);
 }
 

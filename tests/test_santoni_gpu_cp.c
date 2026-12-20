@@ -97,7 +97,7 @@ int main(void)
             assert(m.base.reset_count==2 && m.base.resume_count==3 && (m.seen_sites&(1u<<4)));
             assert(r.memory_retained && !m.base.frees);
             if (site==3) assert(r.restored && r.markers==16);
-            else assert(!r.restored && r.power_pending==13 && !r.gpu_quiescent);
+            else assert(!r.restored && r.power_pending==14 && !r.gpu_quiescent);
         }
         assert(m.base.us<1500000);
         destroy(&m.base); cases++;
@@ -118,11 +118,11 @@ int main(void)
         assert(!sgpu_probe(&io,2,fw,sizeof(fw),&r));
         assert(m.base.reset_count==epoch && m.base.resume_count==epoch);
         if (epoch==0) {
-            assert(!r.restored && r.power_pending==13 && !r.gpu_quiescent);
+            assert(!r.restored && r.power_pending==14 && !r.gpu_quiescent);
             assert(!m.stops && !m.base.exposed && m.base.frees==1);
         }
         else {
-            assert(!r.restored && r.power_pending==13 && !r.gpu_quiescent);
+            assert(!r.restored && r.power_pending==14 && !r.gpu_quiescent);
             assert(epoch==1 ? m.stops==1 : !(m.seen_sites&(1u<<4)));
             assert(r.memory_retained==(epoch==2) && m.base.frees==(epoch==1));
         }
@@ -134,7 +134,7 @@ int main(void)
         struct sgpu_ops io=cp_ops(&m); struct sgpu_report r;
         assert(!sgpu_probe(&io,2,fw,sizeof(fw),&r));
         assert(r.error==SG_BUSY && !m.stops && !m.base.reset_count && !m.base.exposed);
-        assert(!r.restored && r.power_pending==13 && m.base.frees==1);
+        assert(!r.restored && r.power_pending==14 && m.base.frees==1);
         destroy(&m.base); cases++;
     }
     printf("PASS %u A505 stop/resume scenarios; paired bits, preserved fields, checked release and reset epochs\n",cases);

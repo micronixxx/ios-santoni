@@ -109,7 +109,7 @@ int main(int argc,char **argv)
     }
     assert(boot_session(&m,&startup,1));
     assert(startup.g3.passed && startup.g3.completed==2 && startup.g3.writes==8);
-    assert(startup.pixels==256 && startup.memory_retained && !startup.restored && startup.power_pending==13);
+    assert(startup.pixels==256 && startup.memory_retained && !startup.restored && startup.power_pending==14);
     struct sgpu_report saved=startup;
     assert(!boot_session(&m,&startup,1));assert(!memcmp(&saved,&startup,sizeof(saved)));
     memset(&startup,0xcc,sizeof(startup));clobber_stack();

@@ -99,7 +99,7 @@ int main(void)
         assert(r.stock.echo_zero==(i==0) && r.error==(i==0 ? SG_STOCK_HELD : SG_FAULT));
         assert(m.trust_writes==1 && m.echo_reads==1 && m.base.reset_count==1);
         assert(r.memory_retained && !m.base.frees && !r.restored && !r.smmu_restored);
-        assert(!r.gpu_quiescent && r.power_pending==13 && r.markers==16 && !r.pixels && !m.base.blits);
+        assert(!r.gpu_quiescent && r.power_pending==14 && r.markers==16 && !r.pixels && !m.base.blits);
         assert(r.rollback_failure.kind==SG_FAIL_NONE);
         if (i) {
             assert(r.failure.kind==SG_FAIL_READBACK && r.failure.offset==0x3d000);
@@ -127,7 +127,7 @@ int main(void)
         assert(!sgpu_probe(&io,3,fw,sizeof(fw),&r));
         assert(r.stock.attempted && r.stock.held && !r.stock.echo_zero && !m.trust_writes);
         assert(m.trust_reads==2 && r.failure.kind==SG_FAIL_GUARD && r.failure.got==echoes[i]);
-        assert(r.memory_retained && !r.restored && r.power_pending==13 && !m.base.frees);
+        assert(r.memory_retained && !r.restored && r.power_pending==14 && !m.base.frees);
         destroy(&m.base); cases++;
     }
     for (unsigned late=1; late<=15; late++) {
