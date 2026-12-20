@@ -1,0 +1,338 @@
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -28,6 +28,24 @@
+ #define EARLY_ROWS ((EARLY_H - EARLY_INSET_Y - EARLY_BOTTOM_PAD) / EARLY_CELL_H)
+ #define EARLY_COLS ((EARLY_W - 2 * EARLY_INSET_X) / EARLY_CELL_W)
+ 
++/* Redesigned XNU early console: matches the olive shim palette (dark slate,
++ * cyan accents, muted metadata, semantic status colors). */
++#define EARLY_BG        0x00090d12u
++#define EARLY_PANIC_BG  0x003a1014u
++#define EARLY_ACCENT    0x0033d6c8u
++#define EARLY_ACCENT_DIM 0x0020a89cu
++#define EARLY_TEXT      0x00e6edf3u
++#define EARLY_MUTED     0x007f93a8u
++#define EARLY_LINE      0x00253340u
++#define EARLY_OK        0x0043d17au
++#define EARLY_WARN      0x00ffb454u
++#define EARLY_BAD       0x00ff5c5cu
++#define EARLY_HEADER    0u
++#define EARLY_LOG_FIRST 2u
++#define EARLY_LOG_ROWS  ((EARLY_H - EARLY_BOTTOM_PAD - 24u - \
++    (EARLY_INSET_Y + EARLY_LOG_FIRST * EARLY_CELL_H)) / EARLY_CELL_H)
++#define EARLY_HEAD_MAX  32u
++
+ static inline void early_pixel24(unsigned int x, unsigned int y, uint32_t c) {
+ 	if (x >= EARLY_W || y >= EARLY_H) return;
+ 	volatile uint8_t *p = EARLY_FB + (y * EARLY_STRIDE) + (x * 3);
+@@ -54,24 +72,198 @@
+ static unsigned int early_row, early_col;
+ static unsigned int early_started, early_disabled, early_panicking;
+ 
++#if defined(SANTONI)
++static uint32_t early_bg = EARLY_BG;
++static unsigned int early_stage;
++static unsigned int early_force_bad;
++static char early_head[EARLY_HEAD_MAX];
++static unsigned int early_head_len;
++static unsigned int early_line_ready;
++static uint32_t early_line_fg = EARLY_TEXT;
++
+ static void
+-sweet_early_clear_row(void)
++early_fill(unsigned int x0, unsigned int y0, unsigned int x1, unsigned int y1,
++    uint32_t color)
+ {
+-#if defined(SANTONI)
+-	for (unsigned int y = 0; y < EARLY_CELL_H; y++) {
+-		for (unsigned int x = EARLY_INSET_X; x < EARLY_W - EARLY_INSET_X; x++) {
+-			early_pixel24(x, EARLY_INSET_Y + early_row * EARLY_CELL_H + y, 0x00000000u);
++	for (unsigned int y = y0; y < y1; y++) {
++		for (unsigned int x = x0; x < x1; x++) {
++			early_pixel24(x, y, color);
+ 		}
+ 	}
+-#else
++}
++
++static void
++early_draw_cell(unsigned int col, unsigned int abs_row, unsigned char ch,
++    uint32_t fg, uint32_t bg)
++{
++	const unsigned char *glyph = iso_font + (unsigned int)ch * 16;
++	unsigned int x0 = EARLY_INSET_X + col * EARLY_CELL_W;
++	unsigned int y0 = EARLY_INSET_Y + abs_row * EARLY_CELL_H;
++
++	for (unsigned int gy = 0; gy < 16; gy++) {
++		for (unsigned int gx = 0; gx < 8; gx++) {
++			uint32_t pixel = (glyph[gy] & (1u << gx)) ? fg : bg;
++			for (unsigned int sy = 0; sy < EARLY_SCALE; sy++) {
++				for (unsigned int sx = 0; sx < EARLY_SCALE; sx++) {
++					early_pixel24(x0 + gx * EARLY_SCALE + sx,
++					    y0 + gy * EARLY_SCALE + sy, pixel);
++				}
++			}
++		}
++	}
++}
++
++static unsigned int
++early_text(unsigned int col, unsigned int abs_row, const char *s,
++    uint32_t fg, uint32_t bg)
++{
++	while (*s && col < EARLY_COLS) {
++		early_draw_cell(col++, abs_row, (unsigned char)*s++, fg, bg);
++	}
++	return col;
++}
++
++static void
++early_draw_footer(void)
++{
++	const unsigned int seg_w = 8u, gap = 2u, count = 21u;
++	unsigned int total = count * (seg_w + gap) - gap;
++	unsigned int x0 = (EARLY_W - total) / 2u;
++	unsigned int y0 = EARLY_H - EARLY_BOTTOM_PAD - 20u;
++
++	for (unsigned int i = 0; i < count; i++) {
++		unsigned int x = x0 + i * (seg_w + gap);
++		uint32_t c = (i <= early_stage) ?
++		    (early_force_bad ? EARLY_BAD : EARLY_ACCENT) : EARLY_LINE;
++		early_fill(x, y0, x + seg_w, y0 + 4u, c);
++	}
++}
++
++static void
++early_draw_header(unsigned int panic)
++{
++	const char *title = panic ? "XNU / PANIC" : "XNU / OLIVE";
++	const char *subtitle = panic ? "kernel abort | diagnostics captured" :
++	    "Darwin 22.6 | MSM8937 | 720x1520";
++	unsigned int hair = EARLY_INSET_Y - 20u;
++	unsigned int div = EARLY_INSET_Y + EARLY_CELL_H + 8u;
++
++	/* accent hairline above the title, then title + muted subtitle */
++	early_fill(EARLY_INSET_X, hair, EARLY_W - EARLY_INSET_X, hair + 2u,
++	    panic ? EARLY_BAD : EARLY_ACCENT_DIM);
++	early_text(0, EARLY_HEADER, title, panic ? EARLY_BAD : EARLY_ACCENT,
++	    early_bg);
++	early_text(14, EARLY_HEADER, subtitle, EARLY_MUTED, early_bg);
++	early_fill(EARLY_INSET_X, div, EARLY_W - EARLY_INSET_X, div + 2u,
++	    panic ? EARLY_BAD : EARLY_LINE);
++}
++
++static void
++early_clear_log_row(unsigned int row)
++{
++	unsigned int y0 = EARLY_INSET_Y + (EARLY_LOG_FIRST + row) * EARLY_CELL_H;
++	early_fill(EARLY_INSET_X, y0, EARLY_W - EARLY_INSET_X,
++	    y0 + EARLY_CELL_H, early_bg);
++}
++
++static void
++early_begin(unsigned int panic)
++{
++	early_bg = panic ? EARLY_PANIC_BG : EARLY_BG;
++	early_fill(0, 0, EARLY_W, EARLY_H, early_bg);
++	early_row = 0;
++	early_col = 0;
++	early_head_len = 0;
++	early_line_ready = 0;
++	early_line_fg = panic ? EARLY_BAD : EARLY_TEXT;
++	early_draw_header(panic);
++	early_draw_footer();
++}
++
++static int
++early_has(const char *needle)
++{
++	unsigned int n = 0;
++	while (needle[n]) n++;
++	if (n == 0 || n > early_head_len) return 0;
++	for (unsigned int i = 0; i + n <= early_head_len; i++) {
++		unsigned int j = 0;
++		while (j < n && early_head[i + j] == needle[j]) j++;
++		if (j == n) return 1;
++	}
++	return 0;
++}
++
++static void
++early_put_visible(char c)
++{
++	if (early_col >= EARLY_COLS) {
++		early_col = 0;
++		early_row = (early_row + 1u) % EARLY_LOG_ROWS;
++		early_clear_log_row(early_row);
++	}
++	early_draw_cell(early_col, EARLY_LOG_FIRST + early_row,
++	    (unsigned char)c, early_line_fg, early_bg);
++	early_col++;
++}
++
++static void
++early_flush_head(void)
++{
++	unsigned int colon = 0, has_colon = 0;
++	if (early_head_len == 0) {
++		early_line_ready = 1;
++		return;
++	}
++	if (early_force_bad || early_has("PANIC") || early_has("panic") ||
++	    early_has("abort") || early_has("Abort") ||
++	    early_has("Unclassified") || early_has("fault")) {
++		early_line_fg = EARLY_BAD;
++	} else if (early_has("pass=1") || early_has("ready=1")) {
++		early_line_fg = EARLY_OK;
++	} else if (early_has("fail") || early_has("FAIL") ||
++	    early_has("timeout") || early_has("denied") ||
++	    (early_has("error=") && !early_has("error=0"))) {
++		early_line_fg = EARLY_WARN;
++	} else {
++		early_line_fg = EARLY_TEXT;
++	}
++	for (unsigned int i = 0; i < early_head_len; i++) {
++		if (early_head[i] == ':') {
++			colon = i;
++			has_colon = 1;
++			break;
++		}
++	}
++	for (unsigned int i = 0; i < early_head_len; i++) {
++		uint32_t fg = early_line_fg;
++		if (has_colon && early_line_fg == EARLY_TEXT &&
++		    !early_force_bad) {
++			if (i < colon) fg = EARLY_ACCENT;
++			else if (i == colon) fg = EARLY_MUTED;
++		}
++		early_line_fg = fg;
++		early_put_visible(early_head[i]);
++		early_line_fg = (early_line_fg == EARLY_ACCENT ||
++		    early_line_fg == EARLY_MUTED) ? EARLY_TEXT : early_line_fg;
++	}
++	early_head_len = 0;
++	early_line_ready = 1;
++}
++#endif
++
++#if !defined(SANTONI)
++static void
++sweet_early_clear_row(void)
++{
+ 	for (unsigned int y = 0; y < EARLY_CELL_H; y++) {
+ 		volatile uint32_t *line = EARLY_FB + (early_row * EARLY_CELL_H + y) * EARLY_STRIDE;
+ 		for (unsigned int x = 0; x < EARLY_WIDTH; x++) {
+ 			line[x] = 0xff000000u;
+ 		}
+ 	}
+-#endif
+ }
++#endif
+ 
+ /* olive: ramoops mirror of the early console (port from ios-pine).
+  * Format: { u32 sig, u32 start, u32 size, u8 data[] }, 512 KiB ring at
+@@ -135,6 +327,42 @@
+ 	if (early_disabled) {
+ 		return;
+ 	}
++#if defined(SANTONI)
++	if (!early_started) {
++		early_started = 1;
++		early_begin(early_panicking ? 1u : 0u);
++	}
++	sweet_prb_putc(c);
++	if (c == '\r') {
++		early_flush_head();
++		early_col = 0;
++		early_head_len = 0;
++		early_line_ready = 0;
++		early_line_fg = early_force_bad ? EARLY_BAD : EARLY_TEXT;
++		return;
++	}
++	if (c == '\n') {
++		early_flush_head();
++		early_col = 0;
++		early_row = (early_row + 1u) % EARLY_LOG_ROWS;
++		early_clear_log_row(early_row);
++		early_head_len = 0;
++		early_line_ready = 0;
++		early_line_fg = early_force_bad ? EARLY_BAD : EARLY_TEXT;
++		return;
++	}
++	if (!early_line_ready) {
++		if (early_head_len < EARLY_HEAD_MAX) {
++			early_head[early_head_len++] = c;
++			if (early_head_len < EARLY_HEAD_MAX) {
++				return;
++			}
++		}
++		early_flush_head();
++		return;
++	}
++	early_put_visible(c);
++#else
+ 	if (!early_started) {
+ 		early_started = 1;
+ 		sweet_early_clear_row();
+@@ -155,15 +383,6 @@
+ 	const unsigned char *glyph = iso_font + (unsigned char)c * 16;
+ 	for (unsigned int gy = 0; gy < 16; gy++) {
+ 		for (unsigned int sy = 0; sy < EARLY_SCALE; sy++) {
+-#if defined(SANTONI)
+-			unsigned int py = EARLY_INSET_Y + early_row * EARLY_CELL_H + gy * EARLY_SCALE + sy;
+-			for (unsigned int gx = 0; gx < 8; gx++) {
+-				uint32_t pixel = (glyph[gy] & (1u << gx)) ? 0x00ffffffu : 0x00000000u;
+-				for (unsigned int sx = 0; sx < EARLY_SCALE; sx++) {
+-					early_pixel24(EARLY_INSET_X + early_col * EARLY_CELL_W + gx * EARLY_SCALE + sx, py, pixel);
+-				}
+-			}
+-#else
+ 			volatile uint32_t *line = EARLY_FB +
+ 			    (early_row * EARLY_CELL_H + gy * EARLY_SCALE + sy) * EARLY_STRIDE +
+ 			    early_col * EARLY_CELL_W;
+@@ -173,10 +392,10 @@
+ 					line[gx * EARLY_SCALE + sx] = pixel;
+ 				}
+ 			}
+-#endif
+ 		}
+ 	}
+ 	early_col++;
++#endif
+ }
+ 
+ static void
+@@ -193,14 +412,15 @@
+ 	if (early_disabled || stage > 20) {
+ 		return;
+ 	}
+-	uint32_t color = 0xff00ff00u | ((stage & 7u) * 32u << 16);
+ #if defined(SANTONI)
+-	for (unsigned int y = (EARLY_H > (EARLY_BOTTOM_PAD + 16u)) ? (EARLY_H - EARLY_BOTTOM_PAD - 16u) : 0; y < (EARLY_H - EARLY_BOTTOM_PAD); y++) {
+-		for (unsigned int x = stage * 48; x < (stage + 1) * 48; x++) {
+-			early_pixel24(x, y, color);
+-		}
++	if (!early_started) {
++		early_started = 1;
++		early_begin(early_panicking ? 1u : 0u);
+ 	}
++	early_stage = stage;
++	early_draw_footer();
+ #else
++	uint32_t color = 0xff00ff00u | ((stage & 7u) * 32u << 16);
+ 	for (unsigned int y = EARLY_HEIGHT - 32; y < EARLY_HEIGHT; y++) {
+ 		for (unsigned int x = stage * 48; x < (stage + 1) * 48; x++) {
+ 			EARLY_FB[y * EARLY_STRIDE + x] = color;
+@@ -230,6 +450,12 @@
+ 		return;
+ 	}
+ #endif
++#if defined(SANTONI)
++	early_started = 1;
++	early_force_bad = 1;
++	early_line_fg = EARLY_BAD;
++	early_begin(1u);
++#endif
+ 	early_panicking = 1;
+ 	sweet_early_string("\nSWEET EARLY PANIC: ");
+ 	va_list copy;
