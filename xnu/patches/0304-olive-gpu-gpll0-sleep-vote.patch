@@ -1,0 +1,45 @@
+Subject: [PATCH 0304] olive: vote GPLL0 sleep clock for the 400 MHz GFX3D root
+
+The MSM8937 gpll0_clk_src_8937 is parented by gpll0_sleep_clk_src, which
+votes APCS_CLOCK_SLEEP_ENA_VOTE bit 23.  XNU previously set only the
+APCS_GPLL_ENA_VOTE bit 0 vote, yet switched gfx3d_clk_src to GPLL0 / 2.
+Kernel47 therefore saw the gfx3d branch enabled with bit 0 set but CBCR
+bit 31 still asserted (0x80006f01), i.e. the branch never actually turned
+on, and aborted early in sgpu_power without reading GPU MMIO.
+
+Set both GPLL0 votes before the root/branch sequence and log both
+readbacks.  Also document that the root force-enable is held until the
+GFX3D branch reports on, then cleared.
+
+Host tests are not hardware proof.
+
+--- a/bsd/dev/santoni_gpu.c
++++ b/bsd/dev/santoni_gpu.c
+@@ -125,9 +125,15 @@
+         volatile uint32_t *vote = (volatile uint32_t *)sg.maps[SG_VOTE];
+         uint32_t before = vote[0];
+         vote[0] = before | 1u;
++        /* MSM8937 gpll0_clk_src_8937 is parented by gpll0_sleep_clk_src.
++         * Linux enables both votes before the gfx3d root runs from GPLL0. */
++        uint32_t sleep_before = vote[2];
++        vote[2] = sleep_before | (1u << 23);
+         __asm__ volatile("dsb sy" ::: "memory");
+         uint32_t after = vote[0];
+-        printf("SANTONI GPU: GPLL0 vote %08x -> %08x\n", before, after);
++        uint32_t sleep_after = vote[2];
++        printf("SANTONI GPU: GPLL0 vote %08x -> %08x sleep %08x -> %08x\n",
++            before, after, sleep_before, sleep_after);
+     }
+ }
+ 
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -565,6 +565,8 @@
+     uint32_t gfx3d = read32(p, SG_CC, 0x20);
+     if (!checked_write32(p, SG_CC, 0x20, 1, gfx3d | 1u) ||
+         !branch_state(p, 0x20, true)) return false;
++    /* Keep the root force-enabled until the GFX3D branch is actually on;
++     * then clear it so the branch feedback owns the root like Linux. */
+     if (!change(p, SG_CC, CC_CMD, 2, 0) ||
+         !poll(p, SG_CC, CC_CMD, BIT(31), 0, 10000)) return false;
+     trace(p, "GCC root RCG ready; GX next", read32(p, SG_CC, CC_CMD),
