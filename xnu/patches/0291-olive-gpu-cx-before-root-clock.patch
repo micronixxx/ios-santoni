@@ -31,7 +31,7 @@ diff --git a/bsd/dev/santoni_gpu_core.c b/bsd/dev/santoni_gpu_core.c
      uint32_t cx = read32(p, SG_CC, CC_CX), gx = read32(p, SG_CC, CC_GX);
      trace(p, "GCC inherited CX/GX/CFG", cx, gx, read32(p, SG_CC, CC_CFG));
      if ((cx | gx) & (BIT(1) | BIT(2))) {
-@@ -533,16 +536,22 @@
+@@ -533,16 +536,26 @@
          sgpu_failure(p, SG_FAIL_OWNER, SG_CC, 0x20, 1, 0, gfx, 0, gfx, 0, 0);
          return false;
      }
@@ -50,11 +50,15 @@ diff --git a/bsd/dev/santoni_gpu_core.c b/bsd/dev/santoni_gpu_core.c
      if (!change(p, SG_CC, CC_CX, waits | 1u, 0x00282000u)) return false;
      wait_us(p, 2);
      if (!poll(p, SG_CC, CC_CX, BIT(31), BIT(31), 10000)) return false;
++    trace(p, "GCC CX PWR_ON; root RCG next", read32(p, SG_CC, CC_CX),
++        command, read32(p, SG_CC, CC_CFG));
      if (!change(p, SG_CC, 0x20, BIT(13) | BIT(14), BIT(13) | BIT(14))) return false;
 +    /* Keep the root enabled through the GX transition. */
 +    if (!change(p, SG_CC, CC_CMD, 2, 2) ||
 +        !poll(p, SG_CC, CC_CMD, BIT(31), 0, 10000) ||
 +        !change(p, SG_CC, CC_CFG, CC_CFG_MASK, 1) || !update_rcg(p)) return false;
++    trace(p, "GCC root RCG ready; GX next", read32(p, SG_CC, CC_CMD),
++        read32(p, SG_CC, CC_CFG), read32(p, SG_CC, CC_GX));
      p->gx_touched = true; /* even a failed/partial GX enable may leave an unknown engine */
      if (!change(p, SG_CC, CC_GX, waits | 1u, 0x00285000u)) return false;
      wait_us(p, 2);
