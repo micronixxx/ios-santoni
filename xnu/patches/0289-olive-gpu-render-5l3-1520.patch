@@ -1,0 +1,183 @@
+Subject: [PATCH 0289] olive: GPU render arena fits 1520-panel double buffer
+
+0253/0255 raise SGPU_RENDER_HEIGHT to 1520, so SGPU_RENDER_LIVE_PAGES
+(2 x 720x1520x4B) is 2280 pages. SGPU_RENDER_MAX_PAGES stayed 2048 and
+SGPU_RENDER_TABLE_PAGES allocated only four L3 tables (2048 slots), so
+sgpu_render_memory_valid() rejected the render allocation and GPU stayed
+off: "SANTONI GPU: RENDER allocation rejected". The EAGL loader then
+failed renderer admission (installed=0) and backboardd stayed on CPU.
+
+Raise MAX_PAGES to 2560 (five 512-entry L3 tables) and derive the L3 and
+fence page indices from it. The 32 MiB wide-VA base is unchanged because
+0x1200000 + 10 MiB still aligns up to 0x2000000. Legacy bootstrap memory
+offsets are untouched.
+
+diff --git a/bsd/dev/santoni_gpu_core.h b/bsd/dev/santoni_gpu_core.h
+--- a/bsd/dev/santoni_gpu_core.h
++++ b/bsd/dev/santoni_gpu_core.h
+@@ -154,9 +154,11 @@
+  * No caller may write pixels/commands/tables while a submission is busy.
+  */
+ #define SGPU_RENDER_BOS 4u
+-#define SGPU_RENDER_MAX_PAGES 2048u
++#define SGPU_RENDER_MAX_PAGES 2560u /* olive 1520: 5 x 512-entry L3 pages */
++#define SGPU_RENDER_L3_PAGES (SGPU_RENDER_MAX_PAGES / 512u)
++#define SGPU_RENDER_FENCE_PAGE (2u + SGPU_RENDER_L3_PAGES)
+ #define SGPU_RENDER_BO_BYTES (4u * 1024u * 1024u)
+-#define SGPU_RENDER_TABLE_PAGES 7u /* L1, L2, four L3, private fence */
++#define SGPU_RENDER_TABLE_PAGES (SGPU_RENDER_FENCE_PAGE + 1u) /* L1, L2, five L3, private fence */
+ #define SGPU_RENDER_WORDS 100u
+ #define SGPU_RENDER_WAIT_US 200000u
+ enum sgpu_render_format { SG_RENDER_RGBA8 = 1, SG_RENDER_BGRA8 };
+diff --git a/bsd/dev/santoni_gpu_core.c b/bsd/dev/santoni_gpu_core.c
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -2029,11 +2029,11 @@
+     for (unsigned i = 0; i < SGPU_PAGE / 8; i++) {
+         uint64_t want = i == 0 ? m->table_pa[1] | 3 : 0;
+         if (l1[i] != want) return false;
+-        want = i >= (SGPU_RENDER_VA >> 21) && i < (SGPU_RENDER_VA >> 21) + 4 ?
++        want = i >= (SGPU_RENDER_VA >> 21) && i < (SGPU_RENDER_VA >> 21) + SGPU_RENDER_L3_PAGES ?
+             m->table_pa[2 + i - (SGPU_RENDER_VA >> 21)] | 3 : 0;
+         if (l2[i] != want) return false;
+     }
+-    if (l3[0] != (m->table_pa[6] | PTE_RW) || !a->va_used[0]) return false;
++    if (l3[0] != (m->table_pa[SGPU_RENDER_FENCE_PAGE] | PTE_RW) || !a->va_used[0]) return false;
+     for (unsigned slot = 1; slot < SGPU_RENDER_MAX_PAGES; slot++) {
+         uint64_t want = 0;
+         bool used = false;
+@@ -2091,8 +2091,8 @@
+     uint64_t *l2 = l1 + SGPU_PAGE / 8;
+     uint64_t *l3 = l2 + SGPU_PAGE / 8;
+     l1[0] = m->table_pa[1] | 3;
+-    for (unsigned i = 0; i < 4; i++) l2[(SGPU_RENDER_VA >> 21) + i] = m->table_pa[2 + i] | 3;
+-    l3[0] = m->table_pa[6] | PTE_RW;
++    for (unsigned i = 0; i < SGPU_RENDER_L3_PAGES; i++) l2[(SGPU_RENDER_VA >> 21) + i] = m->table_pa[2 + i] | 3;
++    l3[0] = m->table_pa[SGPU_RENDER_FENCE_PAGE] | PTE_RW;
+     a->va_used[0] = 1;
+     a->initialized = true;
+     return true;
+@@ -2227,7 +2227,7 @@
+     s->last_seq = d->last_seq = a->busy;
+     a->destination = dp.handle;
+     a->exposed = true; /* conservative ownership BEFORE first cache/publish operation */
+-    volatile uint32_t *fence = (volatile uint32_t *)(void *)(a->memory.tables + 6 * SGPU_PAGE);
++    volatile uint32_t *fence = (volatile uint32_t *)(void *)(a->memory.tables + SGPU_RENDER_FENCE_PAGE * SGPU_PAGE);
+     *fence = 0;
+     for (unsigned i = 0; i < n; i++) out[i] = commands[i];
+     const struct sgpu_ops *ops = a->ops;
+@@ -2242,7 +2242,7 @@
+ {
+     if (!a || !a->initialized || !a->busy || a->error || !a->exposed) return false;
+     const struct sgpu_ops *ops = a->ops;
+-    uint8_t *fence = a->memory.tables + 6 * SGPU_PAGE;
++    uint8_t *fence = a->memory.tables + SGPU_RENDER_FENCE_PAGE * SGPU_PAGE;
+     uint64_t start = ops->now_us(ops->ctx);
+     for (unsigned i = 0; i <= SGPU_RENDER_WAIT_US / 100; i++) {
+         ops->invalidate(ops->ctx, fence, 64);
+@@ -2324,7 +2324,7 @@
+         if (l3[i] != sgpu_render_live.legacy_l3[i]) return false;
+         if (l1[i] != (i == 0 ? old->pa[1] | 3 : 0)) return false;
+         uint64_t want = i == (SGPU_VA_BASE >> 21) ? old->pa[2] | 3 : 0;
+-        if (linked && i >= (SGPU_RENDER_VA >> 21) && i < (SGPU_RENDER_VA >> 21) + 4)
++        if (linked && i >= (SGPU_RENDER_VA >> 21) && i < (SGPU_RENDER_VA >> 21) + SGPU_RENDER_L3_PAGES)
+             want = a->memory.table_pa[2 + i - (SGPU_RENDER_VA >> 21)] | 3;
+         if (l2[i] != want) return false;
+     }
+@@ -2393,7 +2393,7 @@
+     if (!sgpu_render_live_tables(false)) return sgpu_render_live_fail(SG_BAD_MEMORY);
+     p->ops->clean(p->ops->ctx, a->memory.tables, SGPU_RENDER_TABLE_PAGES * SGPU_PAGE);
+     uint64_t *l2 = (uint64_t *)(void *)(p->memory.va + SGPU_PAGE);
+-    for (unsigned i = 0; i < 4; i++)
++    for (unsigned i = 0; i < SGPU_RENDER_L3_PAGES; i++)
+         l2[(SGPU_RENDER_VA >> 21) + i] = a->memory.table_pa[2 + i] | 3;
+     sgpu_render_live.linked = true;
+     p->ops->clean(p->ops->ctx, l2, SGPU_PAGE);
+@@ -2674,11 +2674,11 @@
+     for (unsigned i = 0; i < SGPU_PAGE / 8; i++) {
+         uint64_t want = i == 0 ? m->table_pa[1] | 3 : 0;
+         if (l1[i] != want) return false;
+-        want = i >= (SGPU_RENDER_VA >> 21) && i < (SGPU_RENDER_VA >> 21) + 4 ?
++        want = i >= (SGPU_RENDER_VA >> 21) && i < (SGPU_RENDER_VA >> 21) + SGPU_RENDER_L3_PAGES ?
+             m->table_pa[2 + i - (SGPU_RENDER_VA >> 21)] | 3 : 0;
+         if (l2[i] != want) return false;
+     }
+-    if (l3[0] != (m->table_pa[6] | PTE_RW) || !a->va_used[0]) return false;
++    if (l3[0] != (m->table_pa[SGPU_RENDER_FENCE_PAGE] | PTE_RW) || !a->va_used[0]) return false;
+     for (unsigned slot = 1; slot < SGPU_RENDER_MAX_PAGES; slot++) {
+         uint64_t want = 0;
+         bool used = false;
+@@ -2725,7 +2725,7 @@
+         if (l3[i] != sgpu_render_live.legacy_l3[i]) return false;
+         if (l1[i] != (i == 0 ? old->pa[1] | 3 : 0)) return false;
+         uint64_t want = i == (SGPU_VA_BASE >> 21) ? old->pa[2] | 3 : 0;
+-        if (linked && i >= (SGPU_RENDER_VA >> 21) && i < (SGPU_RENDER_VA >> 21) + 4)
++        if (linked && i >= (SGPU_RENDER_VA >> 21) && i < (SGPU_RENDER_VA >> 21) + SGPU_RENDER_L3_PAGES)
+             want = a->memory.table_pa[2 + i - (SGPU_RENDER_VA >> 21)] | 3;
+         if (l2[i] != want) return false;
+     }
+@@ -2800,7 +2800,7 @@
+     }
+     sgpu_ui.imported=true;
+     sgpu_ui.phase=SG_LIVE_TLB;
+-    p->ops->clean(p->ops->ctx,l3,4*SGPU_PAGE);
++    p->ops->clean(p->ops->ctx,l3,SGPU_RENDER_L3_PAGES*SGPU_PAGE);
+     if (!sgpu_ui_tables(true) ||
+         !checked_write32(p,SG_SMMU,SG_CB_TLBIASID,0,1) ||
+         !checked_write32(p,SG_SMMU,SG_CB_TLBSYNC,0,0) ||
+@@ -2851,7 +2851,7 @@
+     a->submitted=a->busy;
+     a->bo[0].last_seq=a->bo[1].last_seq=a->busy;
+     a->destination=a->bo[1].handle;
+-    volatile uint32_t *fence=(volatile uint32_t *)(void *)(a->memory.tables+6*SGPU_PAGE);
++    volatile uint32_t *fence=(volatile uint32_t *)(void *)(a->memory.tables+SGPU_RENDER_FENCE_PAGE*SGPU_PAGE);
+     *fence=0;
+     p->ops->clean(p->ops->ctx,(const void *)fence,64);
+     p->ops->clean(p->ops->ctx,s->va,s->bytes);
+@@ -2877,7 +2877,7 @@
+     struct sgpu_render_arena *a=&sgpu_render_live.arena;
+     struct probe *p=&session_core.p;
+     sgpu_ui.phase=SG_LIVE_FENCE;
+-    uint8_t *fence=a->memory.tables+6*SGPU_PAGE;
++    uint8_t *fence=a->memory.tables+SGPU_RENDER_FENCE_PAGE*SGPU_PAGE;
+     uint64_t start=p->ops->now_us(p->ops->ctx);
+     for (unsigned i=0;i<=SGPU_RENDER_WAIT_US/100;i++) {
+         p->ops->invalidate(p->ops->ctx,fence,64);
+@@ -2981,7 +2981,7 @@
+ static uint64_t *__attribute__((noinline)) sgpu_graphics_hw_live_ptes(void)
+ {return (uint64_t *)(void *)(sgpu_graphics_hw.wide?sgpu_graphics_hw.vm.memory.va:sgpu_graphics_hw.owned.tables+2*SGPU_PAGE);}
+ static uint8_t *__attribute__((noinline)) sgpu_graphics_hw_fence_va(void)
+-{return sgpu_graphics_hw.wide?sgpu_graphics_hw.vm.memory.va+GVM_FENCE_PAGE*SGPU_PAGE:sgpu_graphics_hw.owned.tables+6*SGPU_PAGE;}
++{return sgpu_graphics_hw.wide?sgpu_graphics_hw.vm.memory.va+GVM_FENCE_PAGE*SGPU_PAGE:sgpu_graphics_hw.owned.tables+SGPU_RENDER_FENCE_PAGE*SGPU_PAGE;}
+ static bool __attribute__((noinline)) sgpu_graphics_hw_tables(void)
+ {
+     if(sgpu_graphics_hw.wide && !gvm_verify(&sgpu_graphics_hw.vm))return false;
+@@ -3114,7 +3114,7 @@
+         p->ops->clean(p->ops->ctx,root,SGPU_PAGE);
+     } else {
+         for (unsigned i=1;i<SGPU_RENDER_MAX_PAGES;i++)l3[i]=sgpu_graphics_hw.ptes[i]=0;
+-        *(uint32_t *)(void *)(m->tables+6*SGPU_PAGE)=0;
++        *(uint32_t *)(void *)(m->tables+SGPU_RENDER_FENCE_PAGE*SGPU_PAGE)=0;
+     }
+     /* Shader memory stores must not modify the CPU-owned command ring. */
+     unsigned ring=(SGPU_RING_VA-SGPU_VA_BASE)/SGPU_PAGE;
+@@ -3122,8 +3122,8 @@
+     old_l3[ring]=sgpu_graphics_hw.old_l3[ring]=(old_l3[ring]&0x0000fffffffff000ull)|PTE_RO;
+     p->ops->clean(p->ops->ctx,old_l3,SGPU_PAGE);
+     if(!sgpu_graphics_hw.wide) {
+-        p->ops->clean(p->ops->ctx,l3,4*SGPU_PAGE);
+-        p->ops->clean(p->ops->ctx,m->tables+6*SGPU_PAGE,64);
++        p->ops->clean(p->ops->ctx,l3,SGPU_RENDER_L3_PAGES*SGPU_PAGE);
++        p->ops->clean(p->ops->ctx,m->tables+SGPU_RENDER_FENCE_PAGE*SGPU_PAGE,64);
+     }
+     if (!sgpu_graphics_hw_resume())goto done;
+     if (sgpu_graphics_hw.wide) {
+@@ -3182,7 +3182,7 @@
+ bool __attribute__((noinline)) sgpu_graphics_hw_unmap(uint32_t va,uint32_t pages,uint32_t guard)
+ {return sgpu_graphics_hw_change(va,NULL,pages,0,guard);}
+ uint64_t __attribute__((noinline)) sgpu_graphics_hw_fence_pa(void)
+-{return sgpu_graphics_hw_ready()?(sgpu_graphics_hw.wide?sgpu_graphics_hw.vm.memory.pa[GVM_FENCE_PAGE]:sgpu_graphics_hw.owned.table_pa[6]):0;}
++{return sgpu_graphics_hw_ready()?(sgpu_graphics_hw.wide?sgpu_graphics_hw.vm.memory.pa[GVM_FENCE_PAGE]:sgpu_graphics_hw.owned.table_pa[SGPU_RENDER_FENCE_PAGE]):0;}
+ void __attribute__((noinline)) sgpu_graphics_hw_clean(const void *address,uint32_t bytes)
+ {if(sgpu_graphics_hw_ready() && address && bytes)session_core.ops.clean(session_core.ops.ctx,address,bytes);}
+ void __attribute__((noinline)) sgpu_graphics_hw_invalidate(const void *address,uint32_t bytes)
