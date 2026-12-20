@@ -140,7 +140,7 @@ int main(void)
         {SG_MISC, 0xc, 1, 0}, {SG_CC, 0x44, 0x00fff001, 0x00282000},
         {SG_CC, 0x20, 0x60f0, 0x6000}, {SG_CC, 0, 2, 2}, {SG_CC, 4, 0x371f, 0x103},
         {SG_CC, 0x1c, 0x00fff001, 0x00285000},
-        {SG_VOTE, 0xc, 0x200e, 0x200e},
+        {SG_VOTE, 0xc, 0x300e, 0x300e},
         {SG_CC, 0x4c, 1, 1}, {SG_CC, 0x40, 1, 1}, {SG_CC, 0x30, 1, 1},
         {SG_CC, 0x34, 1, 1}, {SG_CC, 0x28, 1, 1}, {SG_CC, 0x20, 1, 1},
         {SG_CC, 0, 2, 0}
@@ -164,7 +164,7 @@ int main(void)
         {SG_CC, 0x44, B(31), B(31)}, {SG_CC, 0, B(31), 0}, {SG_CC, 0, 1, 0},
         {SG_CC, 0x1c, B(31), B(31)},
         {SG_TCU, 0x10, B(31), 0}, {SG_TCU, 0x18, B(31), 0}, {SG_TCU, 0x20, B(31), 0},
-        {SG_TCU, 0x44, B(31), 0},
+        {SG_TCU, 0x38, B(31), 0}, {SG_TCU, 0x44, B(31), 0},
         {SG_CC, 0x4c, 0xf0000000u, 0}, {SG_CC, 0x40, 0xf0000000u, 0},
         {SG_CC, 0x30, 0xf0000000u, 0}, {SG_CC, 0x34, 0xf0000000u, 0},
         {SG_CC, 0x28, 0xf0000000u, 0}, {SG_CC, 0x20, 0xf0000000u, 0}
@@ -213,6 +213,6 @@ int main(void)
         assert(m.base.regs[SG_CC][0x44 / 4] == 0x00222801);
         destroy(&m.base); cases++;
     }
-    printf("PASS %u power scenarios: owners=6 readbacks=15 polls=14; immutable evidence; clocks before GX collapse\n", cases);
+    printf("PASS %u power scenarios: owners=6 readbacks=15 polls=15; immutable evidence; clocks before GX collapse\n", cases);
     return 0;
 }

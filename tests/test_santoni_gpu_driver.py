@@ -77,7 +77,7 @@ class DriverTests(unittest.TestCase):
                         str(self.dev / 'santoni_gpu_core.c'), *core_link_dependencies(self.dev), '-o', str(binary)],
                        check=True, timeout=60)
         output = subprocess.check_output([str(binary)], text=True, timeout=30)
-        self.assertIn('owners=6 readbacks=13 polls=13', output)
+        self.assertIn('owners=6 readbacks=15 polls=15', output)
         self.assertIn('immutable evidence; clocks before GX collapse', output)
 
     def test_actual_private_guards_and_timeout_boundaries(self):

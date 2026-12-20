@@ -1,0 +1,109 @@
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -36,7 +36,7 @@
+ #define CC_CX 0x44u
+ #define CC_CFG_MASK 0x371fu
+ #define CC_VOTE 0xcu
+-#define CC_VOTE_MASK (BIT(1) | BIT(2) | BIT(3))
++#define CC_VOTE_MASK (BIT(1) | BIT(2) | BIT(3) | BIT(12))
+ 
+ struct saved_reg { enum sgpu_block block; uint32_t off, mask, value; };
+ struct probe {
+@@ -567,10 +567,11 @@
+     if (!poll(p, SG_CC, CC_GX, BIT(31), BIT(31), 10000)) return false;
+     wait_us(p, 1000);
+     /* BIMC_GFX depends on APSS_TCU; establish the SMMU votes FIRST.
+-     * Include GTCU_AHB (vote bit13 / 0x12044) as well as TCU/TBU branches. */
++     * Linux clock-gcc-8952 enables APSS_TCU, GFX_TCU, GFX_TBU, SMMU_CFG
++     * and GTCU_AHB together (vote bits 1,2,3,12,13). */
+     if (!change(p, SG_VOTE, CC_VOTE, CC_VOTE_MASK | BIT(13), CC_VOTE_MASK | BIT(13)))
+         return false;
+-    static const uint32_t tcu[] = {0x10, 0x18, 0x20, 0x44};
++    static const uint32_t tcu[] = {0x10, 0x18, 0x20, 0x38, 0x44};
+     for (unsigned i = 0; i < COUNT(tcu); i++)
+         if (!poll(p, SG_TCU, tcu[i], BIT(31), 0, 10000)) return false;
+     static const uint32_t branches[] = {0x4c, 0x40, 0x30, 0x34, 0x28, 0x20};
+--- a/bsd/dev/santoni_gpu.c
++++ b/bsd/dev/santoni_gpu.c
+@@ -79,29 +79,53 @@
+     return false;
+ }
+ 
++static bool sgpu_vote_both(const char *name, uint32_t type, uint32_t id,
++    const uint32_t *pairs, uint32_t npairs, const char *tag)
++{
++    bool active = sgpu_vote(name, 0u, type, id, pairs, npairs, tag);
++    bool sleep = sgpu_vote(name, 1u, type, id, pairs, npairs, tag);
++    return active && sleep;
++}
++
+ static bool sgpu_rpm_round(unsigned round, uint32_t *bits)
+ {
+     static const uint32_t s2[] = {0x6e657773u, 1u, 0x6c766c76u, 384u};
+     static const uint32_t s7[] = {0x6e657773u, 1u, 0x6c766c76u, 384u};
+     static const uint32_t bimc[] = {0x007a484bu, 0x7fffffffu};
+-    static const uint32_t pnoc[] = {0x007a484bu, 19200u};
++    static const uint32_t bimc_slp[] = {0x007a484bu, 200000u};
++    static const uint32_t pnoc[] = {0x007a484bu, 100000u};
++    static const uint32_t snoc[] = {0x007a484bu, 200000u};
++    static const uint32_t sysmmnoc[] = {0x007a484bu, 200000u};
++    static const uint32_t bimc_gpu[] = {0x007a484bu, 400000u};
+     static const uint32_t scale[] = {0x62616e45u, 1u};
+     uint32_t b = 0;
+-    if (sgpu_vote("S2", 0u, 0x61706d73u, 2u, s2, 2u, "GPU S2 VDD_CX level 384"))
++    /* Linux rpm-smd-regulator qcom,set=3 programs S2/S7 in both the
++     * active and sleep sets; do the same instead of active-only votes. */
++    if (sgpu_vote_both("S2", 0x61706d73u, 2u, s2, 2u, "GPU S2 VDD_CX level 384"))
+         b |= 1u;
+-    if (sgpu_vote("S7", 0u, 0x61706d73u, 7u, s7, 2u, "GPU S7 VDD_MX level 384"))
+-        b |= 32u;
+-    if (sgpu_vote("BIMC", 0u, 0x326b6c63u, 0u, bimc, 1u, "GPU BIMC rate"))
++    if (sgpu_vote_both("S7", 0x61706d73u, 7u, s7, 2u, "GPU S7 VDD_MX level 384"))
+         b |= 2u;
+-    if (sgpu_vote("PNOC", 0u, 0x316b6c63u, 0u, pnoc, 1u, "GPU PNOC rate 19.2MHz"))
++    /* SDM439 Linux recovery keeps PNOC/SNOC/BIMC active.  Match those
++     * rates and include the GPU BIMC clock port (clk2 id2). */
++    if (sgpu_vote("BIMC", 0u, 0x326b6c63u, 0u, bimc, 1u, "GPU BIMC active rate"))
+         b |= 4u;
+-    if (sgpu_vote("scaleA", 0u, 0x306b6c63u, 2u, scale, 1u, "GPU clk scale active"))
++    if (sgpu_vote("BIMC", 1u, 0x326b6c63u, 0u, bimc_slp, 1u, "GPU BIMC sleep rate"))
+         b |= 8u;
+-    if (sgpu_vote("scaleS", 1u, 0x306b6c63u, 2u, scale, 1u, "GPU clk scale sleep"))
++    if (sgpu_vote_both("PNOC", 0x316b6c63u, 0u, pnoc, 1u, "GPU PNOC 100MHz"))
+         b |= 16u;
++    if (sgpu_vote_both("SNOC", 0x316b6c63u, 1u, snoc, 1u, "GPU SNOC 200MHz"))
++        b |= 32u;
++    if (sgpu_vote_both("SYSMMN", 0x316b6c63u, 2u, sysmmnoc, 1u, "GPU SYSMMNOC 200MHz"))
++        b |= 64u;
++    if (sgpu_vote_both("BIMCGP", 0x326b6c63u, 2u, bimc_gpu, 1u, "GPU BIMC_GPU 400MHz"))
++        b |= 128u;
++    if (sgpu_vote("scaleA", 0u, 0x306b6c63u, 2u, scale, 1u, "GPU clk scale active"))
++        b |= 256u;
++    if (sgpu_vote("scaleS", 1u, 0x306b6c63u, 2u, scale, 1u, "GPU clk scale sleep"))
++        b |= 512u;
+     printf("SANTONI GPU: RPM round %u bits=%x\n", round, b);
+     *bits = b;
+-    return b == 0x3fu;
++    return b == 0x1ffu;
+ }
+ 
+ static void __attribute__((noinline)) sgpu_rpm_prereqs(void)
+@@ -129,11 +153,18 @@
+          * Linux enables both votes before the gfx3d root runs from GPLL0. */
+         uint32_t sleep_before = vote[2];
+         vote[2] = sleep_before | (1u << 23);
++        /* Also keep SMMU_CFG (APCS_SMMU_CLOCK_BRANCH_ENA_VOTE bit12)
++         * voted explicitly; SDM439 Linux enables it alongside the TCU/TBU
++         * branches, and core preserves it while voting bits 1,2,3,13. */
++        uint32_t smmu_before = vote[3];
++        vote[3] = smmu_before | (1u << 12);
+         __asm__ volatile("dsb sy" ::: "memory");
+         uint32_t after = vote[0];
+         uint32_t sleep_after = vote[2];
++        uint32_t smmu_after = vote[3];
+         printf("SANTONI GPU: GPLL0 vote %08x -> %08x sleep %08x -> %08x\n",
+             before, after, sleep_before, sleep_after);
++        printf("SANTONI GPU: SMMU_CFG vote %08x -> %08x\n", smmu_before, smmu_after);
+         vm_offset_t pll = ml_io_map(0x01821000u, 0x1000u);
+         if (pll) {
+             __asm__ volatile("dsb sy" ::: "memory");
