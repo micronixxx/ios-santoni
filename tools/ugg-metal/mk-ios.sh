@@ -98,6 +98,10 @@ TARGET_FLAGS=(
 LINK_FLAGS=("${TARGET_FLAGS[@]}" ${LD_FLAGS[@]+"${LD_FLAGS[@]}"})
 
 mkdir -p "$OUT" "$WORK"
+# Normalize before the Mesa build cds into $WORK; relative --out paths must
+# still name the caller's output directory at link and upload time.
+OUT="$(cd "$OUT" && pwd)"
+WORK="$(cd "$WORK" && pwd)"
 
 # ---------------------------------------------------------------- 1. libugg.air.dylib (Mesa + AIR + santoni transport)
 if [ "$ONLY_DRIVER" = 0 ]; then
