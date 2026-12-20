@@ -41,7 +41,7 @@ struct sgfx_bo *sgfx_new(struct sgfx_client *c,uint32_t bytes,uint32_t flags)
         if(output[1]<old+span+page && old<output[1]+rounded+page) {failed(c);return NULL;}
     }
     /* Preserve the kernel lease before a failed/malformed mapping response. */
-    struct sgfx_bo *bo=&c->bo[slot];*bo=(struct sgfx_bo){(uint32_t)output[0],(uint32_t)output[1],bytes,flags,NULL,true};
+    struct sgfx_bo *bo=&c->bo[slot];*bo=(struct sgfx_bo){(uint32_t)output[0],(uint32_t)output[1],bytes,flags,0,NULL,true};
     uint64_t length=0;
     if(!c->transport.map(c->transport.context,bo->handle,&bo->cpu,&length) || !bo->cpu ||
         ((uintptr_t)bo->cpu&(page-1)) || length!=rounded || (uintptr_t)bo->cpu>UINTPTR_MAX-rounded) {
