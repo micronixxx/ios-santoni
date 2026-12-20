@@ -1,0 +1,160 @@
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -36,7 +36,12 @@
+ #define CC_CX 0x44u
+ #define CC_CFG_MASK 0x371fu
+ #define CC_VOTE 0xcu
+-#define CC_VOTE_MASK (BIT(1) | BIT(2) | BIT(3) | BIT(12))
++/* Linux recovery reaches the first GPU MMIO with only APSS_TCU (bit1) and
++ * GFX_TCU (bit2) voted in APCS_SMMU_CLOCK_BRANCH_ENA_VOTE (0x6). Keep the
++ * extra SMMU_CFG (bit12), GTCU_AHB (bit13) and GFX_TBU (bit3) votes off
++ * until the SMMU is actually used. */
++#define CC_VOTE_MASK (BIT(1) | BIT(2))
++#define CC_SMMU_VOTE_MASK (BIT(3) | BIT(12) | BIT(13))
+ 
+ struct saved_reg { enum sgpu_block block; uint32_t off, mask, value; };
+ struct probe {
+@@ -542,12 +547,6 @@
+      * GX power-up (Linux gdsc_enable() enables CX's core clock first). The old
+      * XO / 1 root with CBCR=0x6ff1 and branch off during GX power-up left the
+      * first GPU read aborting in sgpu_io_read32(). */
+-    /* Linux gdsc_enable() for CX first sets RETAIN_PERIPH (bit13) and
+-     * RETAIN_MEM (bit14) on gcc_oxili_gfx3d_clk, then clears SW_COLLAPSE.
+-     * Do the same here instead of setting retention after CX is powered.
+-     * Linux GCC probe also clears the OXILI_GFX3D_CBCR sleep-cycle nibble. */
+-    if (!change(p, SG_CC, 0x20, 0xf0u | BIT(13) | BIT(14), BIT(13) | BIT(14)))
+-        return false;
+     if (!change(p, SG_MISC, 0xc, 1, 0)) return false;
+     wait_us(p, 2);
+     /* Clear HW_CONTROL (bit1) and SW_OVERRIDE (bit2) like gdsc_probe does;
+@@ -556,6 +555,12 @@
+     if (!change(p, SG_CC, CC_CX, waits | BIT(1) | BIT(2) | 1u, 0x00282000u)) return false;
+     wait_us(p, 2);
+     if (!poll(p, SG_CC, CC_CX, BIT(31), BIT(31), 10000)) return false;
++    /* Linux gdsc_enable() for CX clears SW_COLLAPSE/polls power FIRST, then
++     * applies RETAIN_MEM (bit14) and RETAIN_PERIPH (bit13) to the non-root
++     * gcc_oxili_gfx3d_clk. Clear the inherited sleep-cycle nibble at the
++     * same time, as Linux GCC probe does. */
++    if (!change(p, SG_CC, 0x20, 0xf0u | BIT(13) | BIT(14), BIT(13) | BIT(14)))
++        return false;
+     trace(p, "GCC CX PWR_ON; root RCG next", read32(p, SG_CC, CC_CX),
+         command, read32(p, SG_CC, CC_CFG));
+     /* Linux rcg set_rate: force-enable the root for the update, program
+@@ -570,12 +575,12 @@
+     wait_us(p, 2);
+     if (!poll(p, SG_CC, CC_GX, BIT(31), BIT(31), 10000)) return false;
+     wait_us(p, 1000);
+-    /* BIMC_GFX depends on APSS_TCU; establish the SMMU votes FIRST.
+-     * Linux clock-gcc-8952 enables APSS_TCU, GFX_TCU, GFX_TBU, SMMU_CFG
+-     * and GTCU_AHB together (vote bits 1,2,3,12,13). */
+-    if (!change(p, SG_VOTE, CC_VOTE, CC_VOTE_MASK | BIT(13), CC_VOTE_MASK | BIT(13)))
+-        return false;
+-    static const uint32_t tcu[] = {0x10, 0x18, 0x20, 0x38, 0x44};
++    /* BIMC_GFX depends on APSS_TCU; Linux recovery has only bits1/2
++     * (APSS_TCU + GFX_TCU) voted before the first GPU MMIO.  Clear any
++     * inherited extra votes so the pre-MMIO state matches recovery. */
++    if (!change(p, SG_VOTE, CC_VOTE, CC_VOTE_MASK | CC_SMMU_VOTE_MASK,
++        CC_VOTE_MASK)) return false;
++    static const uint32_t tcu[] = {0x18, 0x20};
+     for (unsigned i = 0; i < COUNT(tcu); i++)
+         if (!poll(p, SG_TCU, tcu[i], BIT(31), 0, 10000)) return false;
+     static const uint32_t branches[] = {0x4c, 0x40, 0x30, 0x34, 0x28, 0x20};
+@@ -602,6 +607,19 @@
+     return true;
+ }
+ 
++/* SMMU_CFG/GTCU_AHB/GFX_TBU are only needed once the MMU block is touched.
++ * Linux's first GPU MMIO does not have these votes; enabling them before the
++ * GPU probe may leave the TCU in an unexpected state on this boot chain. */
++static bool __attribute__((noinline)) sgpu_smmu_clocks(struct probe *p)
++{
++    if (!change(p, SG_VOTE, CC_VOTE, CC_SMMU_VOTE_MASK, CC_SMMU_VOTE_MASK))
++        return false;
++    static const uint32_t tcu[] = {0x10, 0x38, 0x44};
++    for (unsigned i = 0; i < COUNT(tcu); i++)
++        if (!poll(p, SG_TCU, tcu[i], BIT(31), 0, 10000)) return false;
++    return true;
++}
++
+ static bool __attribute__((noinline)) sgpu_restore_power(struct probe *p)
+ {
+     while (p->saved_count) {
+@@ -905,13 +923,18 @@
+  * check) and runs before the first RBBM_STATUS read. */
+ static bool __attribute__((noinline)) sgpu_a505_early_resume(struct probe *p)
+ {
++    trace(p, "GPU early write CLOCK_CNTL begin", SG_CLOCK_CNTL, 0x55, 0);
+     write32(p, SG_GPU, SG_CLOCK_CNTL, 0x55);
++    trace(p, "GPU early write CLOCK_CNTL done", 0, 0, 0);
+     for (unsigned i = 0; i < COUNT(sgpu_a505_hwcg); i++)
+         write32(p, SG_GPU, sgpu_a505_hwcg[i][0], sgpu_a505_hwcg[i][1]);
++    trace(p, "GPU early write HWCG done", COUNT(sgpu_a505_hwcg), 0, 0);
+     write32(p, SG_GPU, SG_CLOCK_CNTL, 0xaaa8aa00u);
+     write32(p, SG_GPU, SG_ISDB_CNT, 0x182u);
++    trace(p, "GPU early write ISDB done", SG_ISDB_CNT, 0x182, 0);
+     uint32_t old = read32(p, SG_GPU, SG_CLOCK_CNTL);
+     write32(p, SG_GPU, SG_CLOCK_CNTL, old & ~SG_SP_INPUT_CLOCK_MASK);
++    trace(p, "GPU early write release done", old, old & ~SG_SP_INPUT_CLOCK_MASK, 0);
+     p->gpu_resume_touched = true;
+     return true;
+ }
+@@ -1382,6 +1405,7 @@
+     if (report->status & SG_BUSY_MASK) { report->error = SG_BUSY; goto done; }
+     if (mode == 1) { passed = true; goto done; }
+     report->stage = SG_TRANSLATION;
++    if (!sgpu_smmu_clocks(p)) { report->error = SG_POWER_TIMEOUT; goto done; }
+     trace(p, "before powered SMMU read/setup", 0x01c40000, 0x10000, 0);
+     if (!ops->map(ops->ctx, SG_SMMU, 0x01c40000, 0x10000)) { report->error = SG_NO_MAP; goto done; }
+     /* The logging pause and IRQ-mask handoff are not an ownership lock. */
+--- a/bsd/dev/santoni_gpu.c
++++ b/bsd/dev/santoni_gpu.c
+@@ -147,21 +147,22 @@
+         uint32_t before = vote[0];
+         vote[0] = before | 1u;
+         /* MSM8937 gpll0_clk_src_8937 is parented by gpll0_sleep_clk_src.
+-         * Linux enables both votes before the gfx3d root runs from GPLL0. */
++         * Linux's pll_sleep_clk_enable() CLEARS bit23 (the bit is the
++         * hardware "allow PLL off during sleep" vote, not a keep-alive
++         * vote). Recovery debugfs shows APPS_VOTE 0x00008000, i.e. bit23
++         * clear; setting it here disabled the GPLL0 sleep parent. */
+         uint32_t sleep_before = vote[2];
+-        vote[2] = sleep_before | (1u << 23);
+-        /* Also keep SMMU_CFG (APCS_SMMU_CLOCK_BRANCH_ENA_VOTE bit12)
+-         * voted explicitly; SDM439 Linux enables it alongside the TCU/TBU
+-         * branches, and core preserves it while voting bits 1,2,3,13. */
++        vote[2] = sleep_before & ~(1u << 23);
++        /* Do not add SMMU_CFG/GTCU/TBU votes here: recovery Linux reaches
++         * the first GPU MMIO with only APSS_TCU/GFX_TCU voted (0x6).  The
++         * extra SMMU votes are enabled later, immediately before SMMU use. */
+         uint32_t smmu_before = vote[3];
+-        vote[3] = smmu_before | (1u << 12);
+         __asm__ volatile("dsb sy" ::: "memory");
+         uint32_t after = vote[0];
+         uint32_t sleep_after = vote[2];
+-        uint32_t smmu_after = vote[3];
+         printf("SANTONI GPU: GPLL0 vote %08x -> %08x sleep %08x -> %08x\n",
+             before, after, sleep_before, sleep_after);
+-        printf("SANTONI GPU: SMMU_CFG vote %08x -> %08x\n", smmu_before, smmu_after);
++        printf("SANTONI GPU: SMMU vote inherited %08x\n", smmu_before);
+         vm_offset_t pll = ml_io_map(0x01821000u, 0x1000u);
+         if (pll) {
+             __asm__ volatile("dsb sy" ::: "memory");
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -394,8 +394,14 @@
+ static void
+ arm64_implementation_specific_error(arm_saved_state_t *state, uint32_t esr, vm_offset_t far)
+ {
+-#pragma unused (state, esr, far)
+-	panic_plain("Unhandled implementation specific error\n");
++	/* Keep the decoded ESR/FAR and faulting PC/LR visible: early boot has no
++	 * platform error handler yet, and these are the only clues for a GPU MMIO
++	 * parity/external abort. */
++	panic_plain("Unhandled implementation specific error: esr=0x%08x far=0x%016lx "
++	    "pc=0x%016llx lr=0x%016llx cpsr=0x%08x\n", esr, (unsigned long)far,
++	    (unsigned long long)get_saved_state_pc(state),
++	    (unsigned long long)get_saved_state_lr(state),
++	    (unsigned)get_saved_state_cpsr(state));
+ }
+ 
+ #if CONFIG_KERNEL_INTEGRITY
