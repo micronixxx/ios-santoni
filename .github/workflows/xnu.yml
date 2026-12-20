@@ -18,7 +18,7 @@ on:
       userspace_only:
         description: Build only the isolated Santoni graphics userspace probe
         type: choice
-        options: ["false", "true", "mesa", "gles", "capture"]
+        options: ["false", "true", "mesa", "gles", "capture", "metal"]
         default: "false"
       capture_ui:
         description: Also capture a host-modeled interpolated and blended quad
@@ -57,7 +57,7 @@ env:
 
 jobs:
   build:
-    if: ${{ inputs.userspace_only != 'true' && inputs.userspace_only != 'mesa' && inputs.userspace_only != 'gles' && inputs.userspace_only != 'capture' }}
+    if: ${{ inputs.userspace_only != 'true' && inputs.userspace_only != 'mesa' && inputs.userspace_only != 'gles' && inputs.userspace_only != 'capture' && inputs.userspace_only != 'metal' }}
     # Xcode 16.0's explicit older iig target preserves the XNU 8796 IORPC ABI.
     # macos-14 is unavailable and retiring; pin the tested toolchain.
     runs-on: ${{ inputs.runner || 'macos-15' }}
@@ -278,6 +278,55 @@ jobs:
           tar czf "$archive" -C boot-kernel .
           bash tools/gofile-upload.sh "$archive"
 
+  metal_userspace:
+    if: ${{ inputs.userspace_only == 'metal' }}
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select the tested Xcode toolchain
+        run: |
+          XC=/Applications/Xcode_16.0.app
+          test -d "$XC"
+          sudo xcode-select -s "$XC"
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          xcodebuild -version
+          test "$(xcodebuild -version | head -1)" = "Xcode 16.0"
+      - name: Install pinned Mesa build generators
+        run: |
+          mkdir -p out
+          brew install ninja bison flex
+          python3 -m venv out/metal-build-venv
+          out/metal-build-venv/bin/python -m pip install meson==1.7.2 Mako==1.3.9 PyYAML==6.0.2 packaging==25.0
+          echo "$GITHUB_WORKSPACE/out/metal-build-venv/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+      - name: Build ugg Metal, store hook and IPA installer for arm64
+        run: |
+          mkdir -p out
+          set -o pipefail
+          bash tools/ugg-metal/mk-ios.sh --santoni "$GITHUB_WORKSPACE" --out out/ugg-metal-ios 2>&1 | tee out/ugg-metal-build.log
+          bash tools/ugg-store/mk-ios.sh --out out/ugg-store-ios 2>&1 | tee out/ugg-store-build.log
+          bash tools/ugg-ipa/mk-ios.sh --out out/ugg-ipa-ios 2>&1 | tee out/ugg-ipa-build.log
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: ugg-metal-ipa-store-${{ github.sha }}
+          path: |
+            out/ugg-metal-ios/libugg.air.dylib
+            out/ugg-metal-ios/libugg.metal.dylib
+            out/ugg-metal-ios/libugg.metal-loader.dylib
+            out/ugg-metal-ios/ugg_metal_test
+            out/ugg-store-ios/libugg.store.dylib
+            out/ugg-store-ios/ugg_store_test
+            out/ugg-ipa-ios/ipainstall
+            out/ugg-ipa-ios/IPAInstaller.app/IPAInstaller
+            out/ugg-ipa-ios/com.ugg.apps.plist
+            out/ugg-metal-build.log
+            out/ugg-store-build.log
+            out/ugg-ipa-build.log
+          if-no-files-found: warn
+          retention-days: 7
   graphics_userspace:
     if: ${{ inputs.userspace_only == 'true' || inputs.userspace_only == 'mesa' || inputs.userspace_only == 'gles' || inputs.userspace_only == 'capture' }}
     runs-on: ${{ inputs.runner || 'macos-15' }}

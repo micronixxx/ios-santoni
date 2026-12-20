@@ -15,7 +15,7 @@
 #                                  [--only-driver]
 set -euo pipefail
 
-HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd)
 UGG_ROOT=$(cd "$HERE/../.." && pwd)
 SANTONI=${SANTONI_REPO:-$(cd "$UGG_ROOT/../ios-santoni" 2>/dev/null && pwd || true)}
 OUT=${UGG_METAL_OUT:-$HOME/ugg-metal-ios-out}
@@ -26,6 +26,7 @@ JOBS=${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}
 
 MESA_VERSION=25.0.7
 MESA_SHA256=592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6
+if command -v sha256sum >/dev/null 2>&1; then SHA256SUM="sha256sum"; else SHA256SUM="shasum -a 256"; fi
 
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -116,7 +117,7 @@ if [ "$ONLY_DRIVER" = 0 ]; then
 			mv "mesa-$MESA_VERSION.tar.xz.part" "mesa-$MESA_VERSION.tar.xz"
 		fi
 	fi
-	echo "$MESA_SHA256  mesa-$MESA_VERSION.tar.xz" | sha256sum -c --quiet
+	echo "$MESA_SHA256  mesa-$MESA_VERSION.tar.xz" | $SHA256SUM -c --quiet
 
 	# Reconstruct santoni_gpu_graphics_uapi.h from ios-santoni's kernel patch series
 	UAPI_DIR=$WORK/uapi-source
@@ -146,7 +147,7 @@ if [ "$ONLY_DRIVER" = 0 ]; then
 	PATCH_SUM=$( {
 		cat "$SANTONI/tools/santoni-graphics/mesa-ios.patch"
 		for p in $METAL_PATCHES; do cat "$HERE/mesa-patches/$p"; done
-	} | sha256sum | cut -d' ' -f1 )
+	} | $SHA256SUM | cut -d' ' -f1 )
 
 	SRC=$WORK/mesa-src
 	if [ ! -d "$SRC" ] || [ "$(cat "$SRC/.ugg-ios-patches" 2>/dev/null)" != "$PATCH_SUM" ]; then

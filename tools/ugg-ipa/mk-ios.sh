@@ -2,7 +2,7 @@
 # Cross-build on-device `ipainstall` daemon/CLI and `IPAInstaller.app` for iOS 16 arm64 (Cortex-A53).
 # Works in local WSL/Linux (with IOS_SDK=/path/to/iPhoneOS16.5.sdk or ~/theos/sdks) or macOS/Xcode.
 set -euo pipefail
-HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=${UGG_IPA_IOS_OUT:-$HOME/ugg-ipa-ios-out}
 IOS_SDK=${IOS_SDK:-}
 

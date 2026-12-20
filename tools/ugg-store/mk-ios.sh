@@ -1,7 +1,7 @@
 #!/bin/bash
 # Cross-build libugg.store.dylib and ugg_store_test for iOS 16 arm64 (Cortex-A53).
 set -euo pipefail
-HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=${UGG_STORE_IOS_OUT:-$HOME/ugg-store-ios-out}
 IOS_SDK=${IOS_SDK:-}
 
