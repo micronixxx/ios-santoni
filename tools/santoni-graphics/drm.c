@@ -155,6 +155,16 @@ bool sgfx_drm_import_iosurface(int fd,uint32_t surface_id,uint32_t flags,uint32_
     }
     pthread_mutex_unlock(&lock);return ok;
 }
+bool sgfx_drm_set_surface_fence(int fd,uint32_t surface_id,uint32_t sequence)
+{
+    pthread_mutex_lock(&lock);bool ok=false;
+    if(live(fd) && surface_id && client.initialized && !client.failed && !client.closed) {
+        uint64_t input[2]={surface_id,sequence};
+        ok=client.transport.call(client.transport.context,SG_GFX_SURFACE_FENCE,
+            input,2,NULL,0,NULL,0);
+    }
+    pthread_mutex_unlock(&lock);return ok;
+}
 int drmPrimeFDToHandle(int fd,int prime,uint32_t *out)
 {
     /* (ugg Metal) prime is an IOSurface ID (air_metal.c rwa_texture_from_surface) */

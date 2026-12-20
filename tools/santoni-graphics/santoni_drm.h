@@ -16,7 +16,8 @@ void *sgfx_drm_bo_map(int,uint64_t,size_t);
 void sgfx_drm_bo_unmap(void *,size_t);
 void sgfx_drm_bo_mark_dirty(int,uint32_t);
 bool sgfx_drm_status(int,uint32_t *,uint32_t *);
-bool sgfx_drm_import_iosurface(int,uint32_t,uint32_t,uint32_t *);
+bool sgfx_drm_import_iosurface(int fd,uint32_t surface_id,uint32_t flags,uint32_t *out);
+bool sgfx_drm_set_surface_fence(int,uint32_t,uint32_t);
 bool sgfx_ios_connect(struct sgfx_transport *);
 bool sgfx_ios_connect_renderer(struct sgfx_transport *);
 /* Ephemeral observer: no BO mappings, renderer lease or permanent DRM attempt.
