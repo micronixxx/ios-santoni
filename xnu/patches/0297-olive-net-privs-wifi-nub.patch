@@ -23,7 +23,7 @@ and SystemConfiguration.
  	char name[20];
 --- /dev/null
 +++ b/iokit/Kernel/arm/UggWiFiNub.cpp
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,147 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / WCN3620/3680) IORegistry Wi-Fi nubs.
 + *
@@ -79,7 +79,11 @@ and SystemConfiguration.
 +OSDefineMetaClassAndStructors(IO80211Interface, IOEthernetInterface);
 +
 +typedef void (*ugg_wifi_ioreg_cb_t)(const uint8_t mac[6]);
-+extern "C" void ugg_wifi_register_ioreg(ugg_wifi_ioreg_cb_t fn);
++static ugg_wifi_ioreg_cb_t ugg_wifi_ioreg_cb;
++extern "C" void ugg_wifi_register_ioreg(ugg_wifi_ioreg_cb_t fn)
++{
++	ugg_wifi_ioreg_cb = fn;
++}
 +extern "C" void ugg_wifi_ioreg_init(void);
 +
 +static bool ugg_wifi_ioreg_published;
