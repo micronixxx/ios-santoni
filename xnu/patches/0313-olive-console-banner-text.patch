@@ -1,0 +1,11 @@
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -319,7 +319,7 @@
+ {
+ 	uint32_t apple = panic ? EARLY_BAD : 0x00ffffffu;
+ 	uint32_t olive = panic ? EARLY_WARN : EARLY_OLIVE;
+-	const char *title = panic ? "PANIC" : "OLIVE";
++	const char *title = panic ? "PANIC!" : "Olive-iOS | iOS 16.7.16";
+ 	const char *subtitle = panic ? "XNU kernel abort captured" :
+ 	    "XNU 8796 / MSM8937 / 720x1520";
+ 
