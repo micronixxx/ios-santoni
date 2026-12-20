@@ -1,0 +1,27 @@
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -543,6 +543,7 @@
+      * XO / 1 root with CBCR=0x6ff1 and branch off during GX power-up left the
+      * first GPU read aborting in sgpu_io_read32(). */
+     if (!change(p, SG_MISC, 0xc, 1, 0)) return false;
++    wait_us(p, 2);
+     const uint32_t waits = 0x00fff000u;
+     if (!change(p, SG_CC, CC_CX, waits | 1u, 0x00282000u)) return false;
+     wait_us(p, 2);
+@@ -564,6 +565,7 @@
+     if (!change(p, SG_CC, CC_GX, waits | 1u, 0x00285000u)) return false;
+     wait_us(p, 2);
+     if (!poll(p, SG_CC, CC_GX, BIT(31), BIT(31), 10000)) return false;
++    wait_us(p, 1000);
+     /* BIMC_GFX depends on APSS_TCU; establish the SMMU votes FIRST.
+      * Include GTCU_AHB (vote bit13 / 0x12044) as well as TCU/TBU branches. */
+     if (!change(p, SG_VOTE, CC_VOTE, CC_VOTE_MASK | BIT(13), CC_VOTE_MASK | BIT(13)))
+@@ -587,7 +589,7 @@
+     /* MSM8937's six GPU clocks exclude the shared 8952 OXILI_GMEM_CBCR.
+      * Its GFX3D CBCR already owns memory/peripheral retention. Do not access
+      * the unused 0x24 gate or require a readback bit this target does not set. */
+-    wait_us(p, 50);
++    wait_us(p, 5000);
+     trace(p, "XO power/clocks ready", read32(p, SG_CC, CC_CX),
+         read32(p, SG_CC, CC_GX), read32(p, SG_VOTE, CC_VOTE));
+     trace(p, "GCC final CMD/CFG/VOTE", read32(p, SG_CC, CC_CMD),

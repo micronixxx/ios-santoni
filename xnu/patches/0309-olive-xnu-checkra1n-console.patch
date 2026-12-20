@@ -1,0 +1,230 @@
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -23,28 +23,25 @@
+ /* olive panel has rounded corners: keep early-console text out of the corner
+  * arcs (top inset largest — first log lines were clipped by the radius). */
+ #define EARLY_INSET_X 40u
+-#define EARLY_INSET_Y 72u
+ #define EARLY_BOTTOM_PAD 48u
+-#define EARLY_ROWS ((EARLY_H - EARLY_INSET_Y - EARLY_BOTTOM_PAD) / EARLY_CELL_H)
+-#define EARLY_COLS ((EARLY_W - 2 * EARLY_INSET_X) / EARLY_CELL_W)
+-
+-/* Redesigned XNU early console: matches the olive shim palette (dark slate,
+- * cyan accents, muted metadata, semantic status colors). */
+-#define EARLY_BG        0x00090d12u
+-#define EARLY_PANIC_BG  0x003a1014u
+-#define EARLY_ACCENT    0x0033d6c8u
+-#define EARLY_ACCENT_DIM 0x0020a89cu
+-#define EARLY_TEXT      0x00e6edf3u
+-#define EARLY_MUTED     0x007f93a8u
+-#define EARLY_LINE      0x00253340u
+-#define EARLY_OK        0x0043d17au
+-#define EARLY_WARN      0x00ffb454u
+-#define EARLY_BAD       0x00ff5c5cu
+-#define EARLY_HEADER    0u
+-#define EARLY_LOG_FIRST 2u
+-#define EARLY_LOG_ROWS  ((EARLY_H - EARLY_BOTTOM_PAD - 24u - \
+-    (EARLY_INSET_Y + EARLY_LOG_FIRST * EARLY_CELL_H)) / EARLY_CELL_H)
+-#define EARLY_HEAD_MAX  32u
++#define EARLY_LOG_Y 416u
++#define EARLY_LOG_ROWS ((EARLY_H - EARLY_LOG_Y - EARLY_BOTTOM_PAD) / EARLY_CELL_H)
++#define EARLY_COLS ((EARLY_W - 2u * EARLY_INSET_X) / EARLY_CELL_W)
++
++/* checkra1n-inspired olive console: pure black, white ink, olive-green accent,
++ * white bitten apple with a green olive replacing the checkered motif. */
++#define EARLY_BG         0x00000000u
++#define EARLY_PANIC_BG   0x00140808u
++#define EARLY_OLIVE      0x00a8c66cu
++#define EARLY_ACCENT     0x00ffffffu
++#define EARLY_ACCENT_DIM 0x006f8f3au
++#define EARLY_TEXT       0x00f2f2f2u
++#define EARLY_MUTED      0x008b8b8bu
++#define EARLY_LINE       0x00232323u
++#define EARLY_OK         0x00a8c66cu
++#define EARLY_WARN       0x00ffc857u
++#define EARLY_BAD        0x00ff453au
++#define EARLY_HEAD_MAX   32u
+ 
+ static inline void early_pixel24(unsigned int x, unsigned int y, uint32_t c) {
+ 	if (x >= EARLY_W || y >= EARLY_H) return;
+@@ -93,34 +90,104 @@
+ }
+ 
+ static void
+-early_draw_cell(unsigned int col, unsigned int abs_row, unsigned char ch,
+-    uint32_t fg, uint32_t bg)
++early_glyph_px(unsigned int x0, unsigned int y0, unsigned char ch,
++    uint32_t fg, uint32_t bg, unsigned int scale)
+ {
+ 	const unsigned char *glyph = iso_font + (unsigned int)ch * 16;
+-	unsigned int x0 = EARLY_INSET_X + col * EARLY_CELL_W;
+-	unsigned int y0 = EARLY_INSET_Y + abs_row * EARLY_CELL_H;
+-
+ 	for (unsigned int gy = 0; gy < 16; gy++) {
+ 		for (unsigned int gx = 0; gx < 8; gx++) {
+ 			uint32_t pixel = (glyph[gy] & (1u << gx)) ? fg : bg;
+-			for (unsigned int sy = 0; sy < EARLY_SCALE; sy++) {
+-				for (unsigned int sx = 0; sx < EARLY_SCALE; sx++) {
+-					early_pixel24(x0 + gx * EARLY_SCALE + sx,
+-					    y0 + gy * EARLY_SCALE + sy, pixel);
++			for (unsigned int sy = 0; sy < scale; sy++) {
++				for (unsigned int sx = 0; sx < scale; sx++) {
++					early_pixel24(x0 + gx * scale + sx,
++					    y0 + gy * scale + sy, pixel);
+ 				}
+ 			}
+ 		}
+ 	}
+ }
+ 
+-static unsigned int
+-early_text(unsigned int col, unsigned int abs_row, const char *s,
++static void
++early_text_px(unsigned int x, unsigned int y, const char *s,
++    uint32_t fg, uint32_t bg, unsigned int scale)
++{
++	while (*s) {
++		unsigned char ch = (unsigned char)*s++;
++		if (ch < 0x20 || ch > 0x7e) ch = '?';
++		early_glyph_px(x, y, ch, fg, bg, scale);
++		x += 8u * scale;
++	}
++}
++
++static void
++early_text_centered(unsigned int y, const char *s, uint32_t fg, uint32_t bg,
++    unsigned int scale)
++{
++	unsigned int n = 0;
++	while (s[n]) n++;
++	unsigned int width = n * 8u * scale;
++	unsigned int x = width < EARLY_W ? (EARLY_W - width) / 2u : 0;
++	if (x < EARLY_INSET_X) x = EARLY_INSET_X;
++	early_text_px(x, y, s, fg, bg, scale);
++}
++
++static void
++early_draw_cell(unsigned int col, unsigned int row, unsigned char ch,
+     uint32_t fg, uint32_t bg)
+ {
+-	while (*s && col < EARLY_COLS) {
+-		early_draw_cell(col++, abs_row, (unsigned char)*s++, fg, bg);
++	unsigned int x0 = EARLY_INSET_X + col * EARLY_CELL_W;
++	unsigned int y0 = EARLY_LOG_Y + row * EARLY_CELL_H;
++	early_glyph_px(x0, y0, ch, fg, bg, EARLY_SCALE);
++}
++
++static void
++early_draw_brand(uint32_t apple_c, uint32_t olive_c, uint32_t hi_c)
++{
++	const int ax = 300, ay = 205, ox = 466, oy = 214;
++	for (int dy = -78; dy <= 64; dy++) {
++		for (int dx = -82; dx <= 82; dx++) {
++			int in = 0;
++			int lx = dx + 29, ly = dy + 12;
++			int rx = dx - 29;
++			if (lx * lx + ly * ly <= 42 * 42) in = 1;
++			if (rx * rx + ly * ly <= 42 * 42) in = 1;
++			if (dx * dx + (dy - 8) * (dy - 8) <= 48 * 48) in = 1;
++			if (dx >= -2 && dx <= 2 && dy >= -70 && dy <= -38) in = 1;
++			int gx = dx - 23, gy = dy + 57;
++			if (gx * gx + gy * gy * 5 <= 20 * 20) in = 1;
++			int bx = dx - 72, by = dy + 5;
++			if (bx * bx + by * by <= 31 * 31) in = 0;
++			if (in && ax + dx >= 0 && ax + dx < (int)EARLY_W &&
++			    ay + dy >= 0 && ay + dy < (int)EARLY_H)
++				early_pixel24((unsigned)(ax + dx),
++				    (unsigned)(ay + dy), apple_c);
++		}
++	}
++	for (int dy = -38; dy <= 38; dy++) {
++		for (int dx = -30; dx <= 30; dx++) {
++			int tx = dx + dy / 5;
++			if (tx * tx * 34 * 34 + dy * dy * 23 * 23 <=
++			    23 * 23 * 34 * 34)
++				early_pixel24((unsigned)(ox + dx),
++				    (unsigned)(oy + dy), olive_c);
++		}
++	}
++	for (int dy = -22; dy <= -6; dy++) {
++		for (int dx = -16; dx <= -4; dx++) {
++			int tx = dx + 8, ty = dy + 14;
++			if (tx * tx * 5 + ty * ty * 2 <= 6 * 6 * 5)
++				early_pixel24((unsigned)(ox + dx),
++				    (unsigned)(oy + dy), hi_c);
++		}
++	}
++	for (int dy = -52; dy <= -34; dy++) {
++		for (int dx = -2; dx <= 26; dx++) {
++			int lx = dx - 11, ly = dy + 43;
++			if (lx * lx + ly * ly * 5 <= 14 * 14)
++				early_pixel24((unsigned)(ox + dx),
++				    (unsigned)(oy + dy), hi_c);
++		}
+ 	}
+-	return col;
+ }
+ 
+ static void
+@@ -129,12 +196,11 @@
+ 	const unsigned int seg_w = 8u, gap = 2u, count = 21u;
+ 	unsigned int total = count * (seg_w + gap) - gap;
+ 	unsigned int x0 = (EARLY_W - total) / 2u;
+-	unsigned int y0 = EARLY_H - EARLY_BOTTOM_PAD - 20u;
+-
++	unsigned int y0 = 302u;
+ 	for (unsigned int i = 0; i < count; i++) {
+ 		unsigned int x = x0 + i * (seg_w + gap);
+ 		uint32_t c = (i <= early_stage) ?
+-		    (early_force_bad ? EARLY_BAD : EARLY_ACCENT) : EARLY_LINE;
++		    (early_force_bad ? EARLY_BAD : EARLY_OLIVE) : EARLY_LINE;
+ 		early_fill(x, y0, x + seg_w, y0 + 4u, c);
+ 	}
+ }
+@@ -142,26 +208,22 @@
+ static void
+ early_draw_header(unsigned int panic)
+ {
+-	const char *title = panic ? "XNU / PANIC" : "XNU / OLIVE";
+-	const char *subtitle = panic ? "kernel abort | diagnostics captured" :
+-	    "Darwin 22.6 | MSM8937 | 720x1520";
+-	unsigned int hair = EARLY_INSET_Y - 20u;
+-	unsigned int div = EARLY_INSET_Y + EARLY_CELL_H + 8u;
+-
+-	/* accent hairline above the title, then title + muted subtitle */
+-	early_fill(EARLY_INSET_X, hair, EARLY_W - EARLY_INSET_X, hair + 2u,
+-	    panic ? EARLY_BAD : EARLY_ACCENT_DIM);
+-	early_text(0, EARLY_HEADER, title, panic ? EARLY_BAD : EARLY_ACCENT,
+-	    early_bg);
+-	early_text(14, EARLY_HEADER, subtitle, EARLY_MUTED, early_bg);
+-	early_fill(EARLY_INSET_X, div, EARLY_W - EARLY_INSET_X, div + 2u,
+-	    panic ? EARLY_BAD : EARLY_LINE);
++	uint32_t apple = panic ? EARLY_BAD : 0x00ffffffu;
++	uint32_t olive = panic ? EARLY_WARN : EARLY_OLIVE;
++	const char *title = panic ? "PANIC" : "OLIVE";
++	const char *subtitle = panic ? "XNU kernel abort captured" :
++	    "XNU 8796 / MSM8937 / 720x1520";
++
++	early_draw_brand(apple, olive, olive);
++	early_text_centered(334u, title, panic ? EARLY_BAD : 0x00ffffffu,
++	    early_bg, 2u);
++	early_text_centered(368u, subtitle, EARLY_MUTED, early_bg, 2u);
+ }
+ 
+ static void
+ early_clear_log_row(unsigned int row)
+ {
+-	unsigned int y0 = EARLY_INSET_Y + (EARLY_LOG_FIRST + row) * EARLY_CELL_H;
++	unsigned int y0 = EARLY_LOG_Y + row * EARLY_CELL_H;
+ 	early_fill(EARLY_INSET_X, y0, EARLY_W - EARLY_INSET_X,
+ 	    y0 + EARLY_CELL_H, early_bg);
+ }
+@@ -202,7 +264,7 @@
+ 		early_row = (early_row + 1u) % EARLY_LOG_ROWS;
+ 		early_clear_log_row(early_row);
+ 	}
+-	early_draw_cell(early_col, EARLY_LOG_FIRST + early_row,
++	early_draw_cell(early_col, early_row,
+ 	    (unsigned char)c, early_line_fg, early_bg);
+ 	early_col++;
+ }
