@@ -57,7 +57,7 @@ fi
 
 FLAGS=(--target=arm64-apple-ios16.0 -isysroot "$IOS_SDK" -mcpu=cortex-a53
 	-fno-jump-tables -mllvm -enable-machine-outliner=never -mllvm -align-all-functions=4
-	"${LD_FLAGS[@]}")
+	${LD_FLAGS[@]+"${LD_FLAGS[@]}"})
 
 mkdir -p "$OUT/IPAInstaller.app"
 

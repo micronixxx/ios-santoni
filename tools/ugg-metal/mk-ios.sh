@@ -96,7 +96,7 @@ TARGET_FLAGS=(
 	-mllvm -enable-machine-outliner=never
 	-mllvm -align-all-functions=4
 )
-LINK_FLAGS=("${TARGET_FLAGS[@]}" "${LD_FLAGS[@]}")
+LINK_FLAGS=("${TARGET_FLAGS[@]}" ${LD_FLAGS[@]+"${LD_FLAGS[@]}"})
 
 mkdir -p "$OUT" "$WORK"
 
