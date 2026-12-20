@@ -1,0 +1,17 @@
+Subject: [PATCH 0298] olive: cap SANTONI 39-bit VM compressor pool to 1x max_mem
+
+Port ugg 0246: exclude ARM64_BOARD_CONFIG_SANTONI from the macOS 16x
+compressor-pool branch so 39-bit devices with >1024 MiB RAM do not exhaust
+the 48 GiB kernel VA budget in kmem_range_init().
+---
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -811,7 +811,7 @@
+ 	compressor_pool_max_size = C_SEG_MAX_LIMIT;
+ 	compressor_pool_max_size *= c_seg_bufsize;
+ 
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX && !defined(ARM64_BOARD_CONFIG_SANTONI)
+ 
+ 	if (vm_compression_limit == 0) {
+ 		if (max_mem <= (4ULL * 1024ULL * 1024ULL * 1024ULL)) {

@@ -1,0 +1,415 @@
+Subject: [PATCH 0301] olive: pre-allocated scanout pool, 16px blitter and immediate 24bpp hold release
+
+Port ugg 0249/0253: release 24-bpp IOSurface holds right after present() so
+backboardd is not capped to ~26 fps, add a 16-pixel stp write-combining
+blitter and 4x-unrolled dcache clean/invalidate, pre-allocate the six-slot
+contiguous scanout pool at boot, and gate noisy touch/PMIC/HID logs behind
+boot-args while keeping first-line diagnostics.
+---
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -3880,9 +3880,9 @@
+ 
+ 	for (unsigned i = 0; i < sizeof(rails) / sizeof(rails[0]); i++) {
+ 		uint8_t en = 0, range = 0, vset = 0;
+-		bool ok = santoni_spmi_read(rails[i].base | 0x46, &en) &&
+-		    santoni_spmi_read(rails[i].base | 0x40, &range) &&
+-		    santoni_spmi_read(rails[i].base | 0x41, &vset);
++		bool ok = santoni_spmi_read_sid(1, rails[i].base | 0x46, &en) &&
++		    santoni_spmi_read_sid(1, rails[i].base | 0x40, &range) &&
++		    santoni_spmi_read_sid(1, rails[i].base | 0x41, &vset);
+ 		if (ok) {
+ 			printf("SANTONI PMIC: %s en=%#x (%s) range=%#x "
+ 			    "vset=%#x\n", rails[i].name, en,
+@@ -5737,10 +5737,11 @@
+ 	int last_y[10] = {0};
+ 	unsigned int tick = 0, nack = 0, bad = 0, reports = 0;
+ 
++	int diag_log = 0;
++	PE_parse_boot_argn("santonidiaglog", &diag_log, sizeof(diag_log));
+ 	for (;;) {
+-		/* One-line status every 2 s: a single photo of the boot
+-		 * console shows exactly where the touch bring-up stands. */
+-		if ((tick % 200) == 0) {
++		/* One-line status every 2 s: gated behind santonidiaglog after initial line. */
++		if ((tick % 200) == 0 && (tick == 0 || diag_log != 0)) {
+ 			printf("SANTONI DIAG: rpm ch=%d open=%d L10=%d L5=%d "
+ 			    "rxst=%u fifo h/t=%u,%u pmicL5=%02x pmicL10=%02x "
+ 			    "probe=%d nack=%u bad=%u rep=%u\n",
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -430,6 +430,7 @@
+ 		IOLog("SWEET FB: MDP VIG0 src %#x stride %u (boot), direct scanout ready\n",
+ 		    fBootSrc, fBootStride);
+ 		sweet_scanout_set_geometry(fWidth, fHeight, fLogicalW, fLogicalH);
++		sweet_scanout_pool_init(fWidth, fHeight);
+ 		vm_size_t fsz = (vm_size_t)fRowBytes * fHeight;
+ 		for (int i = 0; i < 2; i++) {
+ 			fFlip[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+@@ -640,10 +641,18 @@
+ 	if (rec != NULL) {
+ 		fb->present(rec);
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+-		IOLockLock(fb->fLock);
+-		memcpy(fb->fRetireHold, fb->fShowHold, sizeof(taken));
+-		memcpy(fb->fShowHold, taken, sizeof(taken));
+-		IOLockUnlock(fb->fLock);
++		if (fb->fBpp == 3 && fb->fFlip[0] == NULL) {
++			/* olive/santoni: present() copied pixels synchronously to
++			 * the 24-bpp panel DRAM + dsb sy. Release IOSurface holds
++			 * immediately so backboardd's 2-surface swapchain does not
++			 * stall 2 VSyncs (33 ms) waiting on IOSurfaceIsInUse. */
++			sweet_hold_set(taken, false);
++		} else {
++			IOLockLock(fb->fLock);
++			memcpy(fb->fRetireHold, fb->fShowHold, sizeof(taken));
++			memcpy(fb->fShowHold, taken, sizeof(taken));
++			IOLockUnlock(fb->fLock);
++		}
+ 	}
+ 	sweet_schedule_vsync(fb, sender);
+ }
+@@ -743,6 +752,32 @@
+ 		 * BGR words: 691,200 MMIO stores per frame instead of 2,764,800 byte
+ 		 * stores. Use scalar registers; kernel code must not use NEON/FP. */
+ 		if (((uintptr_t)out & 7u) == 0) {
++			for (; x + 16 <= width; x += 16, out += 48) {
++				if (x + 48 < width) __builtin_prefetch(&in[x + 48], 0, 0);
++				const uint64_t *in64 = (const uint64_t *)(const void *)&in[x];
++				uint64_t v01 = in64[0], v23 = in64[1], v45 = in64[2], v67 = in64[3];
++				uint64_t v89 = in64[4], vab = in64[5], vcd = in64[6], vef = in64[7];
++				uint64_t p0 = v01 & 0x00ffffffull, p1 = (v01 >> 32) & 0x00ffffffull;
++				uint64_t p2 = v23 & 0x00ffffffull, p3 = (v23 >> 32) & 0x00ffffffull;
++				uint64_t p4 = v45 & 0x00ffffffull, p5 = (v45 >> 32) & 0x00ffffffull;
++				uint64_t p6 = v67 & 0x00ffffffull, p7 = (v67 >> 32) & 0x00ffffffull;
++				uint64_t p8 = v89 & 0x00ffffffull, p9 = (v89 >> 32) & 0x00ffffffull;
++				uint64_t pa = vab & 0x00ffffffull, pb = (vab >> 32) & 0x00ffffffull;
++				uint64_t pc = vcd & 0x00ffffffull, pd = (vcd >> 32) & 0x00ffffffull;
++				uint64_t pe = vef & 0x00ffffffull, pf = (vef >> 32) & 0x00ffffffull;
++				uint64_t q0 = p0 | (p1 << 24) | ((p2 & 0xffffull) << 48);
++				uint64_t q1 = (p2 >> 16) | (p3 << 8) | (p4 << 32) | ((p5 & 0xffull) << 56);
++				uint64_t q2 = (p5 >> 8) | (p6 << 16) | (p7 << 40);
++				uint64_t q3 = p8 | (p9 << 24) | ((pa & 0xffffull) << 48);
++				uint64_t q4 = (pa >> 16) | (pb << 8) | (pc << 32) | ((pd & 0xffull) << 56);
++				uint64_t q5 = (pd >> 8) | (pe << 16) | (pf << 40);
++				__asm__ volatile(
++				    "stp %0, %1, [%6]\n\t"
++				    "stp %2, %3, [%6, #16]\n\t"
++				    "stp %4, %5, [%6, #32]"
++				    :: "r"(q0), "r"(q1), "r"(q2), "r"(q3), "r"(q4), "r"(q5), "r"((uintptr_t)out)
++				    : "memory");
++			}
+ 			for (; x + 8 <= width; x += 8, out += 24) {
+ 				uint64_t p0 = in[x] & 0x00ffffffull, p1 = in[x + 1] & 0x00ffffffull;
+ 				uint64_t p2 = in[x + 2] & 0x00ffffffull, p3 = in[x + 3] & 0x00ffffffull;
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -196,6 +196,8 @@
+ 	case kAKSAssertDrop:
+ 	case kAKSAssertConsume:
+ 	case kAKSUnloadSessionBags:
++	case 8:     /* kAKSLockDevice / state assertion no-op on unlocked dev node */
++	case 32:    /* kAKSConfigBackoff / unlock policy query no-op */
+ 		args->scalarOutputCount = 0;
+ 		break;
+ 	case kAKSNotifyStateSet:
+@@ -237,11 +239,15 @@
+ 	}
+ 
+ 	static int aks_log_all = -1;
++	static uint32_t aks_err_logged;
+ 	if (aks_log_all < 0) {
+ 		aks_log_all = 0;
+ 		PE_parse_boot_argn("sweetakslog", &aks_log_all, sizeof(aks_log_all));
+ 	}
+-	if (aks_log_all || (selector != kAKSGetDeviceState && selector != kAKSGetExtDeviceState) || ret != kIOReturnSuccess) {
++	if (aks_log_all || (ret != kIOReturnSuccess && aks_err_logged < 8u)) {
++		if (ret != kIOReturnSuccess) {
++			aks_err_logged++;
++		}
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));
+ 		IOLog("SWEET AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", name, selector,
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -101,12 +101,16 @@
+ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
+ #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+ 
+-/* topaz scanout: at most 6 contiguous 16 MiB surfaces */
+-#define SWEET_SCANOUT_SLOT      (16u << 20)
++/* Pre-allocated MDP5 scanout pool: 6 contiguous panel-sized buffers allocated
++ * once at boot so runtime allocations never trigger vm_page_find_contiguous(). */
+ #define SWEET_SCANOUT_SLOTS     6
+ static uint32_t sweet_scanout_used;             /* bit per slot, sweet_surface_lock */
+ static uint32_t sweet_scanout_w[2], sweet_scanout_h[2];
+ static int      sweet_scanout_enabled = -1;
++static bool     sweet_scanout_pool_inited;
++static IOBufferMemoryDescriptor *sweet_scanout_pool[SWEET_SCANOUT_SLOTS];
++static uint64_t sweet_scanout_pool_pa[SWEET_SCANOUT_SLOTS];
++static uint32_t sweet_scanout_slot_bytes;
+ 
+ void
+ sweet_scanout_set_geometry(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2)
+@@ -117,24 +121,66 @@
+ 	sweet_scanout_h[1] = h2;
+ }
+ 
++void
++sweet_scanout_pool_init(uint32_t width, uint32_t height)
++{
++	if (sweet_scanout_pool_inited || width == 0 || height == 0) {
++		return;
++	}
++	sweet_scanout_pool_inited = true;
++	int on = 1;
++	PE_parse_boot_argn("sweetfb_direct", &on, sizeof(on));
++	sweet_scanout_enabled = on ? 1 : 0;
++	if (!sweet_scanout_enabled) {
++		return;
++	}
++	uint64_t row = ((uint64_t)width * 4u + 255u) & ~255ull;
++	uint64_t sz = round_page(row * height);
++	if (sz == 0 || sz > (16ull << 20)) {
++		return;
++	}
++	sweet_scanout_slot_bytes = (uint32_t)sz;
++	uint32_t ready = 0;
++	for (int i = 0; i < SWEET_SCANOUT_SLOTS; i++) {
++		IOBufferMemoryDescriptor *cmem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++		    kernel_task,
++		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
++		    sz, 0x00000000fffff000ull);
++		if (cmem == NULL || cmem->getLength() < sz) {
++			if (cmem != NULL) {
++				cmem->release();
++			}
++			break;
++		}
++		uint64_t pa = cmem->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
++		if (pa == 0 || pa + sz > 0x100000000ull) {
++			cmem->release();
++			break;
++		}
++		bzero(cmem->getBytesNoCopy(), sz);
++		sweet_scanout_pool[i] = cmem;
++		sweet_scanout_pool_pa[i] = pa;
++		ready++;
++	}
++	IOLog("SWEET SURF: scanout pool ready %u/%u x %u bytes\n",
++	    ready, SWEET_SCANOUT_SLOTS, sweet_scanout_slot_bytes);
++}
++
+ static bool
+ sweet_scanout_eligible(const SweetSurface *s)
+ {
+ 	if (sweet_scanout_enabled < 0) {
+ 		int on = 1;
+ 		PE_parse_boot_argn("sweetfb_direct", &on, sizeof(on));
+-		sweet_scanout_enabled = on;
+-	}
+-	if (!sweet_scanout_enabled || s->bytesPerElement != 4 || s->planeCount > 1 ||
+-	    s->elementWidth != 1 || s->elementHeight != 1 || s->allocSize > SWEET_SCANOUT_SLOT) {
++		sweet_scanout_enabled = on ? 1 : 0;
++	}
++	if (!sweet_scanout_enabled || sweet_scanout_slot_bytes == 0 ||
++	    s->bytesPerElement != 4 || s->planeCount > 1 ||
++	    s->elementWidth != 1 || s->elementHeight != 1 ||
++	    s->allocSize == 0 || s->allocSize > sweet_scanout_slot_bytes) {
+ 		return false;
+ 	}
+-	for (int i = 0; i < 2; i++) {
+-		if (sweet_scanout_w[i] && s->width == sweet_scanout_w[i] && s->height == sweet_scanout_h[i]) {
+-			return true;
+-		}
+-	}
+-	return false;
++	return sweet_scanout_w[0] && s->width == sweet_scanout_w[0] && s->height == sweet_scanout_h[0];
+ }
+ 
+ static int
+@@ -143,7 +189,7 @@
+ 	int slot = -1;
+ 	IOLockLock(sweet_surface_lock);
+ 	for (int i = 0; i < SWEET_SCANOUT_SLOTS; i++) {
+-		if (!(sweet_scanout_used & (1u << i))) {
++		if (sweet_scanout_pool[i] != NULL && !(sweet_scanout_used & (1u << i))) {
+ 			sweet_scanout_used |= 1u << i;
+ 			slot = i;
+ 			break;
+@@ -871,25 +917,13 @@
+ 	if (ret == kIOReturnSuccess && s->memory == NULL && sweet_scanout_eligible(s)) {
+ 		int slot = sweet_scanout_alloc_slot();
+ 		if (slot >= 0) {
+-			/*
+-			 * Real RAM, physically contiguous and below 4 GiB (the display SMMU is
+-			 * bypassed). A raw physical window outside the kernel's RAM maps as
+-			 * Device memory, where bzero/memcpy take alignment faults.
+-			 */
+-			IOBufferMemoryDescriptor *cmem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+-			    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
+-			    s->allocSize, 0x00000000fffff000ull);
+-			uint64_t pa = cmem != NULL ? cmem->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+-			if (cmem != NULL && (pa == 0 || pa + s->allocSize > 0x100000000ull)) {
+-				cmem->release();
+-				cmem = NULL;
+-			}
+-			if (cmem != NULL) {
+-				OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
+-			}
+-			s->memory = cmem;
+-			if (s->memory != NULL) {
+-				s->scanoutPhys = pa;
++			IOBufferMemoryDescriptor *cmem = sweet_scanout_pool[slot];
++			if (cmem != NULL &&
++			    (uint64_t)OSAddAtomic64(s->allocSize,
++			    (volatile SInt64 *)&sweet_surface_wired) + s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
++				cmem->retain();
++				s->memory = cmem;
++				s->scanoutPhys = sweet_scanout_pool_pa[slot];
+ 				s->scanoutSlot = slot;
+ 				s->mapCache = kIOMapDefaultCache;
+ 				uintptr_t va = s->kernelAddress();
+@@ -901,6 +935,10 @@
+ 					ret = kIOReturnNoResources;
+ 				}
+ 			} else {
++				if (cmem != NULL) {
++					OSAddAtomic64(-(SInt64)s->allocSize,
++					    (volatile SInt64 *)&sweet_surface_wired);
++				}
+ 				sweet_scanout_free_slot(slot);
+ 			}
+ 		}
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -82,6 +82,7 @@
+  * directly. The framebuffer sets the full-screen geometry it can scan out.
+  */
+ void sweet_scanout_set_geometry(uint32_t w1, uint32_t h1, uint32_t w2, uint32_t h2);
++void sweet_scanout_pool_init(uint32_t width, uint32_t height);
+ 
+ extern "C" {
+ uint32_t sweet_surface_get_gpu_fence(SweetSurface *surface);
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -573,7 +573,13 @@
+ 	collection->setIntegerValue(kIOHIDEventFieldDigitizerButtonMask, any ? 1 : 0);
+ 	IOLockUnlock(fLock);
+ 
+-	if (was != down) {
++	static int hid_log = -1;
++	if (hid_log < 0) {
++		int v = 0;
++		PE_parse_boot_argn("sweethidlog", &v, sizeof(v));
++		hid_log = v ? 1 : 0;
++	}
++	if (hid_log && was != down) {
+ 		IOLog("SWEET HID: touch %d %s at %d,%d%s\n", finger, down ? "down" : "up", x, y,
+ 		    fEdge[finger] ? " edge" : "");
+ 	}
+--- a/osfmk/arm/caches.c
++++ b/osfmk/arm/caches.c
+@@ -559,38 +559,72 @@
+ void sweet_dcache_clean(vm_offset_t addr, unsigned length);
+ void sweet_dcache_flush(vm_offset_t addr, unsigned length);
+ 
+-static void
+-sweet_dcache_range(vm_offset_t addr, unsigned length, bool invalidate)
+-{
+-	uint64_t ctr;
+-	vm_offset_t line, end;
+-
++static vm_offset_t
++sweet_dcache_line_size(void)
++{
++	static vm_offset_t cached_line;
++	vm_offset_t line = cached_line;
++	if (line == 0) {
++		uint64_t ctr;
++		__asm__ volatile ("mrs %0, ctr_el0" : "=r"(ctr));
++		line = 4UL << ((ctr >> 16) & 0xf);              /* DminLine */
++		cached_line = line;
++	}
++	return line;
++}
++
++void
++sweet_dcache_clean(vm_offset_t addr, unsigned length)
++{
+ 	if (length == 0) {
+ 		__builtin_arm_dsb(DSB_SY);
+ 		return;
+ 	}
+-	__asm__ volatile ("mrs %0, ctr_el0" : "=r"(ctr));
+-	line = 4UL << ((ctr >> 16) & 0xf);              /* DminLine */
+-	end = addr + length;
+-	__builtin_arm_dsb(DSB_SY);
+-	for (vm_offset_t va = addr & ~(line - 1); va < end; va += line) {
+-		if (invalidate) {
++	vm_offset_t line = sweet_dcache_line_size();
++	vm_offset_t va = addr & ~(line - 1);
++	vm_offset_t end = addr + length;
++	__builtin_arm_dsb(DSB_SY);
++	if (line == 64UL) {
++		for (; va + 256UL <= end; va += 256UL) {
++			__asm__ volatile (
++			    "dc cvac, %0\n\tdc cvac, %1\n\tdc cvac, %2\n\tdc cvac, %3"
++			    :: "r"(va), "r"(va + 64UL), "r"(va + 128UL), "r"(va + 192UL) : "memory");
++		}
++		for (; va < end; va += 64UL) {
++			__asm__ volatile ("dc cvac, %0" :: "r"(va) : "memory");
++		}
++	} else {
++		for (; va < end; va += line) {
++			__asm__ volatile ("dc cvac, %0" :: "r"(va) : "memory");
++		}
++	}
++	__builtin_arm_dsb(DSB_SY);
++}
++
++void
++sweet_dcache_flush(vm_offset_t addr, unsigned length)
++{
++	if (length == 0) {
++		__builtin_arm_dsb(DSB_SY);
++		return;
++	}
++	vm_offset_t line = sweet_dcache_line_size();
++	vm_offset_t va = addr & ~(line - 1);
++	vm_offset_t end = addr + length;
++	__builtin_arm_dsb(DSB_SY);
++	if (line == 64UL) {
++		for (; va + 256UL <= end; va += 256UL) {
++			__asm__ volatile (
++			    "dc civac, %0\n\tdc civac, %1\n\tdc civac, %2\n\tdc civac, %3"
++			    :: "r"(va), "r"(va + 64UL), "r"(va + 128UL), "r"(va + 192UL) : "memory");
++		}
++		for (; va < end; va += 64UL) {
+ 			__asm__ volatile ("dc civac, %0" :: "r"(va) : "memory");
+-		} else {
+-			__asm__ volatile ("dc cvac, %0" :: "r"(va) : "memory");
+-		}
+-	}
+-	__builtin_arm_dsb(DSB_SY);
+-}
+-
+-void
+-sweet_dcache_clean(vm_offset_t addr, unsigned length)
+-{
+-	sweet_dcache_range(addr, length, false);
+-}
+-
+-void
+-sweet_dcache_flush(vm_offset_t addr, unsigned length)
+-{
+-	sweet_dcache_range(addr, length, true);
+-}
++		}
++	} else {
++		for (; va < end; va += line) {
++			__asm__ volatile ("dc civac, %0" :: "r"(va) : "memory");
++		}
++	}
++	__builtin_arm_dsb(DSB_SY);
++}

@@ -239,9 +239,12 @@ static void santoni_mock_barrier(const char *fn, __unused const char *kind)
 {
     sync_gpio();
     if (auto_rpm && !strcmp(fn, "santoni_smd_kick")) mock_rpm();
-    if (!strcmp(fn, "santoni_spmi_read_locked")) CHECK(spmi_mutex_held);
+    if (!strcmp(fn, "santoni_spmi_read_locked") ||
+        !strcmp(fn, "santoni_spmi_read_sid_locked")) CHECK(spmi_mutex_held);
     if (buttons.enabled && (!strcmp(fn, "santoni_spmi_read") ||
-                            !strcmp(fn, "santoni_spmi_read_locked"))) {
+                            !strcmp(fn, "santoni_spmi_read_locked") ||
+                            !strcmp(fn, "santoni_spmi_read_sid") ||
+                            !strcmp(fn, "santoni_spmi_read_sid_locked"))) {
         unsigned tick = intervals < 64 ? intervals : 63;
         put32(observer + 5 * 0x8000 + 0x08,
               buttons.stalled ? 0 : buttons.failed[tick] ? 3 : 1);
