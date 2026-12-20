@@ -1,0 +1,218 @@
+Subject: [PATCH 0292] olive: satisfy GPU RPM and GPLL0 prerequisites before core MMIO
+
+The 0291 GDSC/RCG sequence read back correctly, but the first SG_GPU
+read still raised a synchronous external abort.  Replicate the msm-4.19
+gcc-sdm439 probe prerequisites before sgpu_power(): enable PM8953 S2
+(VDD_CX) at level 384, vote BIMC and keepalive PNOC rates, enable RPM
+clock scaling in active and sleep sets, and set the GPLL0 vote bit.
+Expose the existing rpm_requests transport as a generic KVP vote helper
+so GPU and touch share the same SMD channel and ACK validation.  Keep
+the new GPU votes independently disableable with santonigpurpm=0.
+
+Host model tests are not hardware proof.
+
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -3399,8 +3399,15 @@
+ #define RPM_MSG_MSG_ID          0x2367736du     /* "msg#" */
+ #define RPM_MSG_ERR             0x00727265u     /* "err\0" */
+ #define RPM_RSC_LDOA            0x616f646cu     /* "ldoa" */
++#define RPM_RSC_SMPA            0x61706d73u     /* "smpa" */
++#define RPM_RSC_CLK0            0x306b6c63u     /* "clk0" */
++#define RPM_RSC_CLK1            0x316b6c63u     /* "clk1" */
++#define RPM_RSC_CLK2            0x326b6c63u     /* "clk2" */
+ #define RPM_KEY_SWEN            0x6e657773u     /* "swen" */
+ #define RPM_KEY_UV              0x00007675u     /* "uv\0\0" */
++#define RPM_KEY_VLVL            0x6c766c76u     /* "vlvl" */
++#define RPM_KEY_RATE            0x007a484bu     /* "KHz\0" */
++#define RPM_KEY_ENAB            0x62616e45u     /* "EnaB" */
+ 
+ /*
+  * GLINK-RPM native transport (ported from ios-sailfish bsd/dev/sweet_rpm.c,
+@@ -4345,6 +4352,115 @@
+ 	return false;
+ }
+ 
++/*
++ * Generic active(0)/sleep(1) RPM-SMD KVP vote.  Each pair is a 32-bit key
++ * followed by one 32-bit value (the Linux msm_rpm_kvp 4-byte wire form).
++ * Shared with the GPU bring-up so PM8953/GCC prerequisite votes use the
++ * already proven rpm_requests SMD transport and matching-ID ACK rule.
++ */
++bool
++santoni_rpm_kvp_vote(uint32_t set, uint32_t rsc_type, uint32_t rsc_id,
++    const uint32_t *pairs, uint32_t npairs, const char *tag)
++{
++	if (!pairs || !tag || !npairs || npairs > 8u || (set & ~1u)) {
++		return false;
++	}
++	if (!santoni_smd_open_channel()) {
++		return false;
++	}
++	uint32_t id = ++santoni_smd.msg_id;
++	uint32_t data_len = npairs * 12u;
++	uint32_t msg[2u + 5u + 3u * 8u];
++	uint32_t n = 0;
++	msg[n++] = RPM_MSG_REQ;
++	msg[n++] = 20u + data_len;
++	msg[n++] = id;
++	msg[n++] = set;
++	msg[n++] = rsc_type;
++	msg[n++] = rsc_id;
++	msg[n++] = data_len;
++	for (uint32_t i = 0; i < npairs; i++) {
++		msg[n++] = pairs[i * 2u];
++		msg[n++] = 4u;
++		msg[n++] = pairs[i * 2u + 1u];
++	}
++
++	for (unsigned pending = 0; pending < SMD_ALLOC_TBL_SIZE; pending++) {
++		(void)santoni_smd_rx_drain();
++		if (!santoni_smd.resp_ready) break;
++		santoni_smd.resp_ready = false;
++	}
++	if (santoni_smd.rx_remaining) return false;
++	santoni_smd.resp_ready = false;
++	if (!santoni_smd_send(msg, n * 4u)) {
++		return false;
++	}
++	for (int ms = 0; ms < 3000; ms += 10) {
++		(void)santoni_smd_rx_drain();
++		if (santoni_smd.resp_ready) {
++			bool acked = false, err = false, seen_id = false;
++			if (santoni_smd.resp_len >= 8u &&
++			    santoni_smd.resp_len <= sizeof(santoni_smd.resp)) {
++				uint32_t service = 0, hdr_len = 0;
++				memcpy(&service, santoni_smd.resp, 4u);
++				memcpy(&hdr_len, santoni_smd.resp + 4u, 4u);
++				if (service == RPM_MSG_REQ &&
++				    hdr_len == santoni_smd.resp_len - 8u) {
++					uint32_t end = santoni_smd.resp_len;
++					bool bad = false;
++					for (uint32_t i = 8u; i < end;) {
++						if (end - i < 8u) {
++							bad = true;
++							break;
++						}
++						uint32_t type = 0, len = 0;
++						memcpy(&type, santoni_smd.resp + i, 4u);
++						memcpy(&len, santoni_smd.resp + i + 4u, 4u);
++						i += 8u;
++						if (len > end - i) {
++							bad = true;
++							break;
++						}
++						uint32_t padded = (len + 3u) & ~3u;
++						if (padded > end - i) {
++							bad = true;
++							break;
++						}
++						if (type == RPM_MSG_MSG_ID) {
++							if (len != 4u || seen_id) {
++								bad = true;
++								break;
++							}
++							seen_id = true;
++							uint32_t rid = 0;
++							memcpy(&rid, santoni_smd.resp + i, 4u);
++							acked = rid == id;
++						} else if (type == RPM_MSG_ERR) {
++							uint32_t take = len > 47u ? 47u : len;
++							char text[48];
++							memcpy(text, santoni_smd.resp + i, take);
++							text[take] = 0;
++							printf("SANTONI RPM: %s: error '%s'\n",
++							    tag, text);
++							err = true;
++						}
++						i += padded;
++					}
++					if (bad) acked = false;
++				}
++			}
++			if (acked && !err) {
++				printf("SANTONI RPM: %s: ok\n", tag);
++				return true;
++			}
++			santoni_smd.resp_ready = false;
++		}
++		delay(10000);
++	}
++	printf("SANTONI RPM: %s: no ack in 3 s\n", tag);
++	return false;
++}
++
+ struct santoni_touch_point {
+ 	int id;
+ 	int x, y;
+--- a/bsd/dev/santoni_gpu.c
++++ b/bsd/dev/santoni_gpu.c
+@@ -34,6 +34,8 @@
+ extern bool pmap_santoni_pas_cache_control(ppnum_t, unsigned int, unsigned int);
+ extern vm_map_address_t phystokv(uint64_t);
+ extern boolean_t ml_set_interrupts_enabled(boolean_t);
++extern bool santoni_rpm_kvp_vote(uint32_t, uint32_t, uint32_t,
++    const uint32_t *, uint32_t, const char *);
+ /* XNU exports this C ABI but omits its declaration from BSD's thread.h view. */
+ extern void thread_terminate_self(void);
+ void santoni_gpu_start(void);
+@@ -42,6 +44,7 @@
+ static struct {
+     vm_offset_t maps[SG_BLOCKS], pool;
+     uint32_t sizes[SG_BLOCKS], attempted, mode, stock_unsecure;
++    uint32_t rpm_done;
+     int wait_channel;
+     uint32_t stock_pixels;
+     uint32_t g3;
+@@ -54,6 +57,43 @@
+     0x01859000,0x0185b000,0x01845000,0x01812000,0x01c00000,0x01c40000
+ };
+ 
++static void __attribute__((noinline)) sgpu_rpm_prereqs(void)
++{
++    if (sg.rpm_done) return;
++    sg.rpm_done = 1;
++    uint32_t rpm_on = 1;
++    (void)PE_parse_boot_argn("santonigpurpm", &rpm_on, sizeof(rpm_on));
++    if (rpm_on) {
++        static const uint32_t s2[] = {0x6e657773u, 1u, 0x6c766c76u, 384u};
++        bool s2_ok = santoni_rpm_kvp_vote(0u, 0x61706d73u, 2u, s2, 2u,
++            "GPU S2 VDD_CX level 384");
++        static const uint32_t bimc[] = {0x007a484bu, 0x7fffffffu};
++        bool bimc_ok = santoni_rpm_kvp_vote(0u, 0x326b6c63u, 0u, bimc, 1u,
++            "GPU BIMC rate");
++        static const uint32_t pnoc[] = {0x007a484bu, 19200u};
++        bool pnoc_ok = santoni_rpm_kvp_vote(0u, 0x316b6c63u, 0u, pnoc, 1u,
++            "GPU PNOC rate 19.2MHz");
++        static const uint32_t scale[] = {0x62616e45u, 1u};
++        bool scale_act = santoni_rpm_kvp_vote(0u, 0x306b6c63u, 2u, scale, 1u,
++            "GPU clk scale active");
++        bool scale_slp = santoni_rpm_kvp_vote(1u, 0x306b6c63u, 2u, scale, 1u,
++            "GPU clk scale sleep");
++        printf("SANTONI GPU: RPM prerequisites S2=%u BIMC=%u PNOC=%u scale=%u/%u\n",
++            s2_ok ? 1u : 0u, bimc_ok ? 1u : 0u, pnoc_ok ? 1u : 0u,
++            scale_act ? 1u : 0u, scale_slp ? 1u : 0u);
++    } else {
++        printf("SANTONI GPU: RPM prerequisites skipped (santonigpurpm=0)\n");
++    }
++    if (sg.maps[SG_VOTE]) {
++        volatile uint32_t *vote = (volatile uint32_t *)sg.maps[SG_VOTE];
++        uint32_t before = vote[0];
++        vote[0] = before | 1u;
++        __asm__ volatile("dsb sy" ::: "memory");
++        uint32_t after = vote[0];
++        printf("SANTONI GPU: GPLL0 vote %08x -> %08x\n", before, after);
++    }
++}
++
+ static bool io_map(void *ctx, enum sgpu_block block, uint32_t pa, uint32_t bytes)
+ {
+     (void)ctx;
+@@ -62,6 +102,7 @@
+         return false;
+     if (!sg.maps[block]) sg.maps[block] = ml_io_map(pa, bytes);
+     sg.sizes[block] = bytes;
++    if (block == SG_VOTE && sg.maps[block]) sgpu_rpm_prereqs();
+     return sg.maps[block] != 0;
+ }
+ 
