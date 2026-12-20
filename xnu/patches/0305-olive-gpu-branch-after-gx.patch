@@ -1,0 +1,97 @@
+Subject: [PATCH 0305] olive: enable GFX3D branch after GX power-up, clear root force last
+
+Kernel47/48 showed gcc_oxili_gfx3d_clk staying halted (CBCR bit 31 still
+set, 0x80006f01) when its branch was enabled before GX power-up, even with
+CX powered, GPLL0 votes present, and the root force-enabled.  The DT's
+GX GDSC owns the gfx3d_clk_src root (qcom,enable-root-clk), not the
+GFX3D branch; CX's GDSC does not force its core_clk.  The last hardware-
+working ordering (kernel46) powered GX first and enabled the branch
+afterward.
+
+Restore the post-GX branch order, including 0x20 in the normal branch
+loop and journal, while keeping the 400 MHz GPLL0/2 root and the CBCR
+sleep-cycle nibble clear.  Hold the root force-enable through GX and
+branch bring-up, then clear it once all branches report on so branch
+feedback owns the root as in the Linux live state.
+
+Update the power-sequence host test for the new write/poll order.
+
+Host tests are not hardware proof.
+
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -46,7 +46,7 @@
+     struct saved_reg saved[32];
+     uint32_t saved_count;
+     bool gpu_live, smmu_live, dma_exposed, restoring, gpu_owned, gx_touched, commands_started;
+-    bool gpu_resumed, gpu_resume_touched, gfx3d_early;
++    bool gpu_resumed, gpu_resume_touched;
+ };
+ 
+ static uint32_t little32(const uint8_t *p)
+@@ -558,17 +558,6 @@
+     if (!change(p, SG_CC, CC_CMD, 2, 2) ||
+         !poll(p, SG_CC, CC_CMD, BIT(31), 0, 10000) ||
+         !change(p, SG_CC, CC_CFG, CC_CFG_MASK, 0x103u) || !update_rcg(p)) return false;
+-    /* Linux gdsc_enable(CX) enables gcc_oxili_gfx3d_clk immediately after CX
+-     * power-up and before GX power-up. Journal it later with the other
+-     * branches so reverse cleanup still disables it before GX collapse. */
+-    p->gfx3d_early = true;
+-    uint32_t gfx3d = read32(p, SG_CC, 0x20);
+-    if (!checked_write32(p, SG_CC, 0x20, 1, gfx3d | 1u) ||
+-        !branch_state(p, 0x20, true)) return false;
+-    /* Keep the root force-enabled until the GFX3D branch is actually on;
+-     * then clear it so the branch feedback owns the root like Linux. */
+-    if (!change(p, SG_CC, CC_CMD, 2, 0) ||
+-        !poll(p, SG_CC, CC_CMD, BIT(31), 0, 10000)) return false;
+     trace(p, "GCC root RCG ready; GX next", read32(p, SG_CC, CC_CMD),
+         read32(p, SG_CC, CC_CFG), read32(p, SG_CC, CC_GX));
+     p->gx_touched = true; /* even a failed/partial GX enable may leave an unknown engine */
+@@ -580,23 +569,15 @@
+     static const uint32_t tcu[] = {0x10, 0x18, 0x20};
+     for (unsigned i = 0; i < COUNT(tcu); i++)
+         if (!poll(p, SG_TCU, tcu[i], BIT(31), 0, 10000)) return false;
+-    static const uint32_t branches[] = {0x4c, 0x40, 0x30, 0x34, 0x28};
++    static const uint32_t branches[] = {0x4c, 0x40, 0x30, 0x34, 0x28, 0x20};
+     for (unsigned i = 0; i < COUNT(branches); i++) {
+         if (!change(p, SG_CC, branches[i], 1, 1) ||
+             !branch_state(p, branches[i], true)) return false;
+     }
+-    /* Deferred journal entry restores the inherited GFX3D branch-off state. */
+-    gfx3d = read32(p, SG_CC, 0x20);
+-    if (!(gfx3d & 1u)) {
+-        if (!checked_write32(p, SG_CC, 0x20, 1, gfx3d | 1u)) return false;
+-    }
+-    if (p->saved_count >= COUNT(p->saved)) {
+-        sgpu_failure(p, SG_FAIL_GUARD, SG_CC, 0x20, 1, 0, gfx3d, 0, gfx3d, 0, 0);
+-        return false;
+-    }
+-    p->saved[p->saved_count++] = (struct saved_reg){SG_CC, 0x20, 1u, 0u};
+-    p->gfx3d_early = false;
+-    if (!branch_state(p, 0x20, true)) return false;
++    /* Keep the root force-enabled through GX and branch bring-up; clear it
++     * once all branches are on so their feedback owns the root like Linux. */
++    if (!change(p, SG_CC, CC_CMD, 2, 0) ||
++        !poll(p, SG_CC, CC_CMD, BIT(31), 0, 10000)) return false;
+     trace(p, "GCC GPU branches A", read32(p, SG_CC, 0x20),
+         read32(p, SG_CC, 0x28), read32(p, SG_CC, 0x40));
+     trace(p, "GCC GPU branches B", read32(p, SG_CC, 0x4c),
+@@ -614,18 +595,6 @@
+ 
+ static bool __attribute__((noinline)) sgpu_restore_power(struct probe *p)
+ {
+-    if (p->gfx3d_early) {
+-        uint32_t now = read32(p, SG_CC, 0x20);
+-        write32(p, SG_CC, 0x20, now & ~1u);
+-        if (!branch_state(p, 0x20, false)) return false;
+-        uint32_t got = read32(p, SG_CC, 0x20);
+-        if (got & 1u) {
+-            sgpu_failure(p, SG_FAIL_READBACK, SG_CC, 0x20, 1, 0,
+-                now, now & ~1u, got, 0, 0);
+-            return false;
+-        }
+-        p->gfx3d_early = false;
+-    }
+     while (p->saved_count) {
+         struct saved_reg r = p->saved[p->saved_count - 1];
+         uint32_t now = read32(p, r.block, r.off);

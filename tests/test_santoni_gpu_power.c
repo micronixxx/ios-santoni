@@ -139,10 +139,11 @@ int main(void)
     const struct site writes[] = {
         {SG_MISC, 0xc, 1, 0}, {SG_CC, 0x44, 0x00fff001, 0x00282000},
         {SG_CC, 0x20, 0x60f0, 0x6000}, {SG_CC, 0, 2, 2}, {SG_CC, 4, 0x371f, 0x103},
-        {SG_CC, 0, 2, 0}, {SG_CC, 0x1c, 0x00fff001, 0x00285000},
+        {SG_CC, 0x1c, 0x00fff001, 0x00285000},
         {SG_VOTE, 0xc, 0xe, 0xe},
         {SG_CC, 0x4c, 1, 1}, {SG_CC, 0x40, 1, 1}, {SG_CC, 0x30, 1, 1},
-        {SG_CC, 0x34, 1, 1}, {SG_CC, 0x28, 1, 1}
+        {SG_CC, 0x34, 1, 1}, {SG_CC, 0x28, 1, 1}, {SG_CC, 0x20, 1, 1},
+        {SG_CC, 0, 2, 0}
     };
     for (unsigned i = 0; i < sizeof(writes) / sizeof(writes[0]); i++) {
         struct failure_model m; failure_init(&m, &r);
@@ -155,18 +156,17 @@ int main(void)
         assert(r.failure.want == writes[i].want && r.failure.saved_count == i + 1);
         assert(r.failure.old == m.old && r.failure.written == m.written && r.failure.got == m.got);
         assert(!r.failure.elapsed_us && !r.failure.budget_us);
-        assert(r.restored == (i <= 6)); /* after GX is awake, an unread GPU must stay powered */
+        assert(r.restored == (i <= 5)); /* after GX is awake, an unread GPU must stay powered */
         assert(r.rollback_failure.kind == (r.restored ? SG_FAIL_NONE : SG_FAIL_GUARD));
         destroy(&m.base); cases++;
     }
     const struct site polls[] = {
-        {SG_CC, 0, B(31), 0}, {SG_CC, 0, 1, 0},
-        {SG_CC, 0x44, B(31), B(31)}, {SG_CC, 0x20, 0xf0000000u, 0},
+        {SG_CC, 0x44, B(31), B(31)}, {SG_CC, 0, B(31), 0}, {SG_CC, 0, 1, 0},
         {SG_CC, 0x1c, B(31), B(31)},
         {SG_TCU, 0x10, B(31), 0}, {SG_TCU, 0x18, B(31), 0}, {SG_TCU, 0x20, B(31), 0},
-        {SG_CC, 0x28, 0xf0000000u, 0},
+        {SG_CC, 0x4c, 0xf0000000u, 0}, {SG_CC, 0x40, 0xf0000000u, 0},
         {SG_CC, 0x30, 0xf0000000u, 0}, {SG_CC, 0x34, 0xf0000000u, 0},
-        {SG_CC, 0x40, 0xf0000000u, 0}, {SG_CC, 0x4c, 0xf0000000u, 0}
+        {SG_CC, 0x28, 0xf0000000u, 0}, {SG_CC, 0x20, 0xf0000000u, 0}
     };
     for (unsigned i = 0; i < sizeof(polls) / sizeof(polls[0]); i++) {
         struct failure_model m; failure_init(&m, &r);
@@ -178,7 +178,7 @@ int main(void)
         assert(r.failure.offset == polls[i].off && r.failure.mask == polls[i].mask);
         assert(r.failure.want == polls[i].want && (r.failure.got & polls[i].mask) != polls[i].want);
         assert(r.failure.budget_us == 10000 && r.failure.elapsed_us == 10000);
-        assert(r.restored == (i <= 3));
+        assert(r.restored == (i <= 2));
         assert(r.rollback_failure.kind == (r.restored ? SG_FAIL_NONE : SG_FAIL_GUARD));
         destroy(&m.base); cases++;
     }
@@ -212,6 +212,6 @@ int main(void)
         assert(m.base.regs[SG_CC][0x44 / 4] == 0x00222801);
         destroy(&m.base); cases++;
     }
-    printf("PASS %u power scenarios: owners=6 readbacks=13 polls=13; immutable evidence; clocks before GX collapse\n", cases);
+    printf("PASS %u power scenarios: owners=6 readbacks=14 polls=13; immutable evidence; clocks before GX collapse\n", cases);
     return 0;
 }
