@@ -146,8 +146,24 @@ static int unsupported(int fd)
 {pthread_mutex_lock(&lock);int r=live(fd)?-EOPNOTSUPP:-EBADF;pthread_mutex_unlock(&lock);return result(r);}
 int drmPrimeHandleToFD(int fd,uint32_t h,uint32_t flags,int *out)
 {(void)h;(void)flags;(void)out;return unsupported(fd);}
+bool sgfx_drm_import_iosurface(int fd,uint32_t surface_id,uint32_t flags,uint32_t *out)
+{
+    pthread_mutex_lock(&lock);bool ok=false;
+    if(live(fd) && surface_id && out) {
+        struct sgfx_bo *bo=sgfx_import_surface(&client,surface_id,flags);
+        if(bo) {*out=bo->handle;ok=true;}
+    }
+    pthread_mutex_unlock(&lock);return ok;
+}
 int drmPrimeFDToHandle(int fd,int prime,uint32_t *out)
-{(void)prime;(void)out;return unsupported(fd);}
+{
+    /* (ugg Metal) prime is an IOSurface ID (air_metal.c rwa_texture_from_surface) */
+    uint32_t name=0;
+    if(prime<=0 || !out)return result(-EINVAL);
+    if(!sgfx_drm_import_iosurface(fd,(uint32_t)prime,SGFX_WRITE,&name) || !name)
+        return result(live(fd)?-ENOENT:-EBADF);
+    *out=name;return 0;
+}
 int drmSyncobjCreate(int fd,uint32_t flags,uint32_t *out)
 {(void)flags;(void)out;return unsupported(fd);}
 int drmSyncobjDestroy(int fd,uint32_t h) {(void)h;return unsupported(fd);}

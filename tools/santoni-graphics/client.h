@@ -14,7 +14,7 @@ struct sgfx_transport {
     void (*unmap)(void *,uint32_t,uint8_t *);
     void (*close)(void *);
 };
-struct sgfx_bo {uint32_t handle,gpu_va,bytes,flags;uint8_t *cpu;bool cpu_dirty;};
+struct sgfx_bo {uint32_t handle,gpu_va,bytes,flags,surface_id;uint8_t *cpu;bool cpu_dirty;};
 struct sgfx_client {
     struct sgfx_transport transport;
     uint64_t info[10];
@@ -25,6 +25,7 @@ struct sgfx_client {
 };
 bool sgfx_init(struct sgfx_client *,const struct sgfx_transport *);
 struct sgfx_bo *sgfx_new(struct sgfx_client *,uint32_t,uint32_t);
+struct sgfx_bo *sgfx_import_surface(struct sgfx_client *,uint32_t,uint32_t);
 bool sgfx_free(struct sgfx_client *,uint32_t);
 uint32_t sgfx_submit(struct sgfx_client *,const struct sgpu_graphics_wire_ib *,uint32_t,const uint32_t *,uint32_t);
 bool sgfx_wait(struct sgfx_client *,uint32_t);

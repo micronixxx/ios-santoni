@@ -49,6 +49,34 @@ struct sgfx_bo *sgfx_new(struct sgfx_client *c,uint32_t bytes,uint32_t flags)
     }
     return bo;
 }
+/* Zero-copy IOSurface import (kernel SG_GFX_IMPORT_SURFACE): the returned handle
+ * aliases the surface's pages in the GPU VA space. No CPU alias is mapped here;
+ * callers that need CPU pixels use the IOSurface itself. */
+struct sgfx_bo *sgfx_import_surface(struct sgfx_client *c,uint32_t surface_id,uint32_t flags)
+{
+    if(!live(c) || !surface_id || (flags!=SGFX_READ && flags!=SGFX_WRITE) ||
+        c->submitted!=c->completed)return NULL;
+    for(unsigned i=0;i<SGPU_GRAPHICS_UAPI_HANDLES;i++)if(c->bo[i].handle && c->bo[i].surface_id==surface_id) {
+        if(c->bo[i].flags==flags)return &c->bo[i];
+        return NULL;
+    }
+    unsigned slot=0;while(slot<SGPU_GRAPHICS_UAPI_HANDLES && c->bo[slot].handle)slot++;
+    if(slot==SGPU_GRAPHICS_UAPI_HANDLES)return NULL;
+    uint64_t input[2]={surface_id,flags},output[4]={};
+    if(!c->transport.call(c->transport.context,SG_GFX_IMPORT_SURFACE,input,2,output,4,NULL,0))return NULL;
+    uint64_t page=c->info[1],rounded=((uint64_t)output[2]+page-1)&~(page-1);
+    if(!output[0] || output[0]>UINT32_MAX || lookup(c,(uint32_t)output[0]) || output[3]!=output[0] ||
+        !output[2] || output[2]>c->info[6] || output[2]>UINT32_MAX ||
+        output[1]<c->info[4]+page || output[1]>c->info[4]+c->info[5]-rounded-page ||
+        (output[1]&(page-1))) {failed(c);return NULL;}
+    for(unsigned i=0;i<SGPU_GRAPHICS_UAPI_HANDLES;i++)if(c->bo[i].handle) {
+        uint64_t old=c->bo[i].gpu_va,span=((uint64_t)c->bo[i].bytes+page-1)&~(page-1);
+        if(output[1]<old+span+page && old<output[1]+rounded+page) {failed(c);return NULL;}
+    }
+    struct sgfx_bo *bo=&c->bo[slot];
+    *bo=(struct sgfx_bo){(uint32_t)output[0],(uint32_t)output[1],(uint32_t)output[2],flags,surface_id,NULL,false};
+    return bo;
+}
 bool sgfx_wait(struct sgfx_client *c,uint32_t sequence)
 {
     if(!live(c) || !sequence || sequence>c->submitted)return false;
