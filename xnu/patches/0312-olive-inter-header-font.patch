@@ -1,0 +1,170 @@
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -80,6 +80,8 @@
+ static uint32_t early_line_fg = EARLY_TEXT;
+ static const uint8_t *early_logo_rle;
+ static uint32_t early_logo_rle_len, early_logo_w, early_logo_h;
++static const uint8_t *early_ui_font;
++static uint32_t early_ui_font_len;
+ 
+ static void
+ early_fill(unsigned int x0, unsigned int y0, unsigned int x1, unsigned int y1,
+@@ -143,6 +145,86 @@
+ 	early_glyph_px(x0, y0, ch, fg, bg, EARLY_SCALE);
+ }
+ 
++static inline uint32_t
++early_blend24(uint32_t fg, uint32_t bg, unsigned int a)
++{
++	if (a == 0) return bg;
++	if (a >= 255) return fg;
++	unsigned int r = (((fg >> 16) & 255u) * a +
++	    ((bg >> 16) & 255u) * (255u - a) + 127u) / 255u;
++	unsigned int g = (((fg >> 8) & 255u) * a +
++	    ((bg >> 8) & 255u) * (255u - a) + 127u) / 255u;
++	unsigned int b = ((fg & 255u) * a +
++	    (bg & 255u) * (255u - a) + 127u) / 255u;
++	return (r << 16) | (g << 8) | b;
++}
++
++static uint16_t
++early_ui_u16(const uint8_t *p)
++{
++	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
++}
++
++static uint32_t
++early_ui_u32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++/* Draw a centered header string with the proportional Inter atlas from ADT.
++ * Falls back to the built-in 8x16 bitmap font if the atlas is absent/bad. */
++static void
++early_ui_text_centered(unsigned int y, const char *s, uint32_t fg, uint32_t bg)
++{
++	if (early_ui_font == NULL || early_ui_font_len < 8u) {
++		early_text_centered(y, s, fg, bg, 2u);
++		return;
++	}
++	const uint8_t *f = early_ui_font;
++	uint32_t count = early_ui_u32(f + 4u);
++	if (count != 95u || early_ui_font_len < 8u + count * 12u) {
++		early_text_centered(y, s, fg, bg, 2u);
++		return;
++	}
++	const uint8_t *data = f + 8u + count * 12u;
++	uint32_t data_len = early_ui_font_len - 8u - count * 12u;
++	unsigned int width = 0;
++	for (const char *p = s; *p; p++) {
++		unsigned char ch = (unsigned char)*p;
++		if (ch < 0x20 || ch > 0x7e) ch = '?';
++		width += f[8u + (uint32_t)(ch - 0x20) * 12u];
++	}
++	unsigned int x = width < EARLY_W ? (EARLY_W - width) / 2u : 0u;
++	if (x < EARLY_INSET_X) x = EARLY_INSET_X;
++	for (const char *p = s; *p; p++) {
++		unsigned char ch = (unsigned char)*p;
++		if (ch < 0x20 || ch > 0x7e) ch = '?';
++		const uint8_t *e = f + 8u + (uint32_t)(ch - 0x20) * 12u;
++		unsigned int adv = e[0], w = e[1], h = e[2];
++		int left = (int8_t)e[3], top = (int8_t)e[4];
++		uint32_t off = early_ui_u16(e + 6u), len = early_ui_u16(e + 8u);
++		if (off <= data_len && len <= data_len - off) {
++			const uint8_t *rle = data + off;
++			uint32_t total = (uint32_t)w * h, pix = 0;
++			uint32_t o = 0;
++			int gx0 = (int)x + left, gy0 = (int)y + top;
++			while (o + 1u < len && pix < total) {
++				unsigned int n = rle[o], a = rle[o + 1u];
++				o += 2u;
++				while (n-- && pix < total) {
++					if (a)
++						early_pixel24((unsigned int)(gx0 + (int)(pix % w)),
++						    (unsigned int)(gy0 + (int)(pix / w)),
++						    early_blend24(fg, bg, a));
++					pix++;
++				}
++			}
++		}
++		x += adv;
++	}
++}
++
+ static void
+ early_draw_brand(uint32_t apple_c, uint32_t olive_c, uint32_t hi_c)
+ {
+@@ -242,9 +324,9 @@
+ 	    "XNU 8796 / MSM8937 / 720x1520";
+ 
+ 	early_draw_brand(apple, olive, olive);
+-	early_text_centered(334u, title, panic ? EARLY_BAD : 0x00ffffffu,
+-	    early_bg, 2u);
+-	early_text_centered(368u, subtitle, EARLY_MUTED, early_bg, 2u);
++	early_ui_text_centered(334u, title, panic ? EARLY_BAD : 0x00ffffffu,
++	    early_bg);
++	early_ui_text_centered(368u, subtitle, EARLY_MUTED, early_bg);
+ }
+ 
+ static void
+@@ -437,6 +519,30 @@
+ 	if (early_started && !early_panicking) {
+ 		early_fill(0, 0, EARLY_W, EARLY_LOG_Y, early_bg);
+ 		early_draw_header(0);
++		early_draw_footer();
++	}
++#endif
++}
++
++void
++sweet_early_load_font(void)
++{
++#if defined(SANTONI)
++	if (early_ui_font != NULL) return;
++	DTEntry chosen = NULL;
++	const void *prop = NULL;
++	unsigned int size = 0;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    chosen == NULL)
++		return;
++	if (SecureDTGetProperty(chosen, "olive-ui-font", &prop, &size) != kSuccess ||
++	    prop == NULL || size < 8u + 95u * 12u || size > 65536u)
++		return;
++	early_ui_font = (const uint8_t *)prop;
++	early_ui_font_len = size;
++	if (early_started && !early_panicking) {
++		early_fill(0, 0, EARLY_W, EARLY_LOG_Y, early_bg);
++		early_draw_header(0);
+ 		early_draw_footer();
+ 	}
+ #endif
+--- a/osfmk/arm64/sweet_early.h
++++ b/osfmk/arm64/sweet_early.h
+@@ -13,6 +13,7 @@
+ void sweet_early_relocate(uint64_t base);
+ void sweet_early_disable(void);
+ void sweet_early_load_logo(void);
++void sweet_early_load_font(void);
+ #else
+ static inline void sweet_early_mark(unsigned int stage, const char *label)
+ {
+@@ -21,6 +22,7 @@
+ }
+ static inline void sweet_early_disable(void) {}
+ static inline void sweet_early_load_logo(void) {}
++static inline void sweet_early_load_font(void) {}
+ #endif
+ 
+ #endif
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -367,6 +367,7 @@
+ 	PE_init_platform(FALSE, args); /* Get platform expert set up */
+ 	sweet_early_mark(2, "PE_init_platform done");
+ 	sweet_early_load_logo();
++	sweet_early_load_font();
+ 
+ #if __arm64__
+ 	configure_timer_apple_regs();
