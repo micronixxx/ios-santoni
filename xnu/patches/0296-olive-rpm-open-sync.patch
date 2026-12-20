@@ -1,0 +1,168 @@
+Subject: [PATCH 0296] olive: sync SMD open handshake and compact RPM GPU logs
+
+Kernel43 showed the RPM answered the first request with the right msg#
+but our RX tail was already 40 bytes ahead: polling had drained a stale
+FIFO packet before the RPM reset its RX head to zero.  A later reset then
+rewrote TX head while TX tail was live, corrupting both rings.
+
+Wait for fresh RPM reset/open acknowledgements without touching the RX
+FIFO, align empty rings to remote-owned endpoints only after OPENED, and
+collapse the per-vote GPU RPM diagnostics to one status line (two on fail).
+
+Host tests are not hardware proof.
+
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -4098,9 +4098,17 @@
+ 	}
+ 	santoni_rpm_d.open_stage = 4;
+ 
+-	/* Linux qcom_smd_channel_reset + qcom_smd_channel_open, polled. */
++	/*
++	 * Linux qcom_smd_channel_reset + qcom_smd_channel_open, but wait for
++	 * fresh RPM acknowledgements.  A RAM boot can inherit RX state OPENED
++	 * and stale FIFO bytes from the previous OS; accepting that stale state
++	 * would consume old bytes before the RPM resets its ring pointers and
++	 * leave our RX tail desynchronised from its head.  Do not drain the RX
++	 * FIFO until the reset/open handshake has been acknowledged.
++	 */
+ 	santoni_smd.rx_remaining = santoni_smd.rx_received = 0;
+ 	santoni_smd.resp_ready = false;
++	smd_write_flag(santoni_smd.rxinfo, FLAG_FSTATE, 0);
+ 	smd_write32(santoni_smd.txinfo, INFO_STATE, SMD_CLOSED);
+ 	for (uint32_t f = 0; f < 8u; f++) {
+ 		smd_write_flag(santoni_smd.txinfo, f, 0);
+@@ -4111,41 +4119,86 @@
+ 	smd_write32(santoni_smd.rxinfo, INFO_TAIL, 0);
+ 	santoni_smd_kick();
+ 
++	uint32_t rx_prev = smd_read32(santoni_smd.rxinfo, INFO_STATE);
++	for (int ms = 0; ms < 500; ms++) {
++		uint32_t st = smd_read32(santoni_smd.rxinfo, INFO_STATE);
++		bool fs = smd_read_flag(santoni_smd.rxinfo, FLAG_FSTATE);
++		if (fs) {
++			smd_write_flag(santoni_smd.rxinfo, FLAG_FSTATE, 0);
++		}
++		if (st == SMD_CLOSED) {
++			rx_prev = st;
++			break;
++		}
++		if (fs) {
++			rx_prev = st;
++			break;
++		}
++		delay(1000);
++	}
++	santoni_rpm_d.open_rs1 = rx_prev;
++
++	smd_write_flag(santoni_smd.rxinfo, FLAG_FSTATE, 0);
+ 	santoni_smd_set_state(SMD_OPENING);
+-	rs = SMD_CLOSED;
++	bool open_ack = false;
+ 	for (int ms = 0; ms < 1500; ms++) {
+-		(void)santoni_smd_rx_drain();
+-		rs = smd_read32(santoni_smd.rxinfo, INFO_STATE);
+-		if (rs == SMD_OPENING || rs == SMD_OPENED) {
++		uint32_t st = smd_read32(santoni_smd.rxinfo, INFO_STATE);
++		bool fs = smd_read_flag(santoni_smd.rxinfo, FLAG_FSTATE);
++		if (fs) {
++			smd_write_flag(santoni_smd.rxinfo, FLAG_FSTATE, 0);
++		}
++		if ((st == SMD_OPENING || st == SMD_OPENED) &&
++		    (fs || st != rx_prev)) {
++			rx_prev = st;
++			open_ack = true;
+ 			break;
+ 		}
+ 		delay(1000);
+ 	}
+-	santoni_rpm_d.open_rs1 = rs;
+-	if (rs != SMD_OPENING && rs != SMD_OPENED) {
++	santoni_rpm_d.open_rs2 = rx_prev;
++	if (!open_ack) {
+ 		santoni_rpm_d.open_stage = 5;
+-		printf("SANTONI RPM: remote never opened (state %u)\n", rs);
++		printf("SANTONI RPM: remote never opened (state %u)\n", rx_prev);
+ 		return false;
+ 	}
++
++	smd_write_flag(santoni_smd.rxinfo, FLAG_FSTATE, 0);
+ 	santoni_smd_set_state(SMD_OPENED);
+-	rs = SMD_OPENING;
++	rs = rx_prev;
+ 	for (int ms = 0; ms < 3000; ms++) {
+-		(void)santoni_smd_rx_drain();
+ 		rs = smd_read32(santoni_smd.rxinfo, INFO_STATE);
++		bool fs = smd_read_flag(santoni_smd.rxinfo, FLAG_FSTATE);
++		if (fs) {
++			smd_write_flag(santoni_smd.rxinfo, FLAG_FSTATE, 0);
++		}
+ 		if (rs == SMD_OPENED) {
+ 			break;
+ 		}
+ 		delay(1000);
+ 	}
+-	santoni_rpm_d.open_rs2 = rs;
+ 	if (rs != SMD_OPENED) {
+ 		santoni_rpm_d.open_stage = 6;
+ 		printf("SANTONI RPM: remote never finished open (state %u)\n", rs);
+ 		return false;
+ 	}
++
++	/* Align both rings to the remote-owned endpoints, discarding any
++	 * pre-existing FIFO bytes instead of draining them. */
++	uint32_t mask = santoni_smd.fifo_size - 1u;
++	uint32_t tx_tail = smd_read32(santoni_smd.txinfo, INFO_TAIL);
++	uint32_t rx_head = smd_read32(santoni_smd.rxinfo, INFO_HEAD);
++	if (tx_tail <= mask) {
++		smd_write32(santoni_smd.txinfo, INFO_HEAD, tx_tail);
++	}
++	if (rx_head <= mask) {
++		smd_write32(santoni_smd.rxinfo, INFO_TAIL, rx_head);
++	}
++	smd_write_flag(santoni_smd.rxinfo, FLAG_FSTATE, 0);
++	santoni_smd.resp_ready = false;
++	santoni_smd.rx_remaining = santoni_smd.rx_received = 0;
+ 	santoni_smd.open = true;
+ 	santoni_rpm_d.open_stage = 7;
+-	printf("SANTONI RPM: channel open\n");
++	printf("SANTONI RPM: channel open (tx=%u rx=%u)\n", tx_tail, rx_head);
+ 	return true;
+ }
+ 
+--- a/bsd/dev/santoni_gpu.c
++++ b/bsd/dev/santoni_gpu.c
+@@ -64,20 +64,19 @@
+     bool ok = santoni_rpm_kvp_vote(set, type, id, pairs, npairs, tag);
+     uint32_t d[52];
+     santoni_rpm_diag_get(d);
+-    printf("SANTONI GPU: RPM %s ok=%u vote=%x/%x rx=%u resp=%u ack=%u err=%u flags=%x open=%x rs=%x/%x map=%x/%x/%x\n",
+-        name, ok ? 1u : 0u, d[0], d[1], d[2], d[3], d[4], d[5], d[7],
+-        d[8], d[9], d[10], d[11], d[12], d[13]);
+-    printf("SANTONI GPU: RPMX %s send=%x tlen=%u txht=%x txst=%x rx=%x rxa=%x off=%x/%x/%x/%x fsz=%x fl=%x\n",
+-        name, d[14], d[15], d[16], d[17], d[18], d[19],
+-        d[20], d[21], d[22], d[23], d[24], d[25]);
+-    printf("SANTONI GPU: RPMY %s entry=%x/%x open=%x/%x pd=%x/%x snap=%x resp=%x\n",
+-        name, d[26] & 0xffffu, d[26] >> 16, d[27] & 0xffffu, d[27] >> 16,
+-        d[28] & 0xffffu, d[28] >> 16, d[29], d[30]);
+-    printf("SANTONI GPU: RPMR %s %08x %08x %08x %08x %08x %08x %08x %08x\n",
+-        name, d[31], d[32], d[33], d[34], d[35], d[36], d[37], d[38]);
+-    printf("SANTONI GPU: RPMF %s %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+-        name, d[39], d[40], d[41], d[42], d[43], d[44], d[45], d[46], d[47], d[48]);
+-    return ok;
++    if (ok) {
++        printf("SANTONI GPU: RPM %-6s ok   id=%x tx=%x/%x rx=%x/%x\n",
++            name, d[1] & 0xffffu, d[16] & 0xffffu, d[16] >> 16,
++            d[18] & 0xffffu, (d[18] >> 16) & 0xffu);
++        return true;
++    }
++    printf("SANTONI GPU: RPM %-6s FAIL id=%x stage=%x ack=%u err=%u tx=%x/%x rx=%x/%x\n",
++        name, d[1] & 0xffffu, d[0], d[4], d[5],
++        d[16] & 0xffffu, d[16] >> 16,
++        d[18] & 0xffffu, (d[18] >> 16) & 0xffu);
++    printf("SANTONI GPU: RPM %-6s why  send=%x rx=%x open=%x rs=%x/%x map=%x/%x/%x\n",
++        name, d[14], d[18], d[8], d[9], d[10], d[11], d[12], d[13]);
++    return false;
+ }
+ 
+ static bool sgpu_rpm_round(unsigned round, uint32_t *bits)
