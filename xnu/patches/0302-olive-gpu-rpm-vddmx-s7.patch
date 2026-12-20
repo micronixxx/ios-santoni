@@ -1,0 +1,51 @@
+Subject: [PATCH 0302] olive: vote RPM S7 VDD_MX for GPU and trace GCC branches
+
+SDM439 GPU power needs PM8953 S7 (VDD_MX) at level 384 in addition to
+S2 (VDD_CX); the previous prerequisite set only voted S2 and left MX at
+its DT retention init level. Vote both smpa2 and smpa7 in the RPM round
+and include S7 in the prerequisite mask, plus log the final six GPU
+branch CBCR values before the first powered GPU MMIO read.
+
+Host tests are not hardware proof.
+
+---
+--- a/bsd/dev/santoni_gpu.c
++++ b/bsd/dev/santoni_gpu.c
+@@ -82,12 +82,15 @@
+ static bool sgpu_rpm_round(unsigned round, uint32_t *bits)
+ {
+     static const uint32_t s2[] = {0x6e657773u, 1u, 0x6c766c76u, 384u};
++    static const uint32_t s7[] = {0x6e657773u, 1u, 0x6c766c76u, 384u};
+     static const uint32_t bimc[] = {0x007a484bu, 0x7fffffffu};
+     static const uint32_t pnoc[] = {0x007a484bu, 19200u};
+     static const uint32_t scale[] = {0x62616e45u, 1u};
+     uint32_t b = 0;
+     if (sgpu_vote("S2", 0u, 0x61706d73u, 2u, s2, 2u, "GPU S2 VDD_CX level 384"))
+         b |= 1u;
++    if (sgpu_vote("S7", 0u, 0x61706d73u, 7u, s7, 2u, "GPU S7 VDD_MX level 384"))
++        b |= 32u;
+     if (sgpu_vote("BIMC", 0u, 0x326b6c63u, 0u, bimc, 1u, "GPU BIMC rate"))
+         b |= 2u;
+     if (sgpu_vote("PNOC", 0u, 0x316b6c63u, 0u, pnoc, 1u, "GPU PNOC rate 19.2MHz"))
+@@ -98,7 +101,7 @@
+         b |= 16u;
+     printf("SANTONI GPU: RPM round %u bits=%x\n", round, b);
+     *bits = b;
+-    return b == 0x1fu;
++    return b == 0x3fu;
+ }
+ 
+ static void __attribute__((noinline)) sgpu_rpm_prereqs(void)
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -569,6 +569,10 @@
+         if (!change(p, SG_CC, branches[i], 1, 1) ||
+             !branch_state(p, branches[i], true)) return false;
+     }
++    trace(p, "GCC GPU branches A", read32(p, SG_CC, 0x20),
++        read32(p, SG_CC, 0x28), read32(p, SG_CC, 0x40));
++    trace(p, "GCC GPU branches B", read32(p, SG_CC, 0x4c),
++        read32(p, SG_CC, 0x30), read32(p, SG_CC, 0x34));
+     /* MSM8937's six GPU clocks exclude the shared 8952 OXILI_GMEM_CBCR.
+      * Its GFX3D CBCR already owns memory/peripheral retention. Do not access
+      * the unused 0x24 gate or require a readback bit this target does not set. */
