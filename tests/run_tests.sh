@@ -98,6 +98,9 @@ python3 tests/test_santoni_performance.py
 echo "== SANTONI: vendor A505 target, command packets and firmware preparation =="
 python3 tests/test_santoni_gpu_prepare.py
 
+echo "== SANTONI: ugg Metal multiclient and A505 compute admission contracts =="
+python3 -m unittest tests.test_santoni_gpu_metal_kernel
+
 echo "== SANTONI: actual guarded A505 kernel core, cache/DMA and offscreen tests =="
 python3 tests/test_santoni_gpu_driver.py
 python3 -m unittest tests.test_santoni_gpu_stock
