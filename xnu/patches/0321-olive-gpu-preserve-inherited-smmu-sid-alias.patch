@@ -1,0 +1,59 @@
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -780,6 +780,7 @@
+ 
+ struct smmu_saved {
+     uint32_t cr0, smr, s2cr, cbar, cba2r, sctlr, tcr, tcr2, mair0, mair1;
++    uint32_t smr_use;
+     uint64_t ttbr0, ttbr1;
+     bool matching, changed;
+ };
+@@ -814,9 +815,27 @@
+         (uint32_t)(s->ttbr0 >> 32));
+     trace(p, "SMMU inherited TTBR1lo/1hi", (uint32_t)s->ttbr1,
+         (uint32_t)(s->ttbr1 >> 32), 0);
+-    /* Do not rewrite a valid match for another stream or another CB. */
+-    if ((s->matching && (s->smr & BIT(31)) && (s->smr & 0x7fff7fffu)) ||
+-        ((s->sctlr & 1u) && (s->cbar & (3u << 16)) != BIT(16))) {
++    /* Do not rewrite a valid match for another stream or another CB.
++     * The boot chain leaves SMR0 valid with mask=1/id=0 (SID0 and SID1)
++     * routed to the disabled CB0. Preserve that narrow GPU alias set when
++     * taking CB0 over so SID1 traffic cannot become unmatched; reject any
++     * broader or foreign stream-match programming. */
++    s->smr_use = 0;
++    if (s->matching) {
++        uint32_t smr_mask = (s->smr >> 16) & 0x7fffu;
++        uint32_t smr_id = s->smr & 0x7fffu;
++        bool smr_valid = (s->smr & BIT(31)) != 0;
++        bool smr_hits_sid0 = !(smr_id & ~smr_mask);
++        bool smr_narrow = (smr_mask & ~1u) == 0;
++        if (smr_valid && !(smr_hits_sid0 && smr_narrow)) {
++            trace(p, "SMMU owner precheck A failed", s->matching, s->smr, s->cbar);
++            return false;
++        }
++        s->smr_use = (smr_valid && smr_hits_sid0 && smr_narrow) ?
++            ((s->smr & 0x7fff7fffu) | BIT(31)) : BIT(31);
++        trace(p, "SMMU SMR0 takeover decision", s->smr, s->smr_use, s->smr_use & 0x7fff7fffu);
++    }
++    if ((s->sctlr & 1u) && (s->cbar & (3u << 16)) != BIT(16)) {
+         trace(p, "SMMU owner precheck A failed", s->matching, s->smr, s->cbar);
+         return false;
+     }
+@@ -884,7 +903,7 @@
+     uint32_t cr0 = (s->cr0 & ~(BIT(0) | BIT(2) | BIT(5))) | BIT(1) | BIT(4) | BIT(10);
+     if (!checked_write32(p, SG_SMMU, 0, ~0u, cr0) || /* reject unmatched streams FIRST */
+         !checked_write32(p, SG_SMMU, SG_CB, ~0u, sctlr) ||
+-        (s->matching && !checked_write32(p, SG_SMMU, SG_SMR0, ~0u, BIT(31))) ||
++        (s->matching && !checked_write32(p, SG_SMMU, SG_SMR0, ~0u, s->smr_use)) ||
+         !checked_write32(p, SG_SMMU, SG_S2CR0, ~0u, 0)) return false;
+     trace(p, "SMMU enabled; reading back", read32(p, SG_SMMU, 0),
+         read32(p, SG_SMMU, SG_CB), read32(p, SG_SMMU, SG_S2CR0));
+@@ -893,7 +912,7 @@
+         read32(p, SG_SMMU, SG_CB) == sctlr &&
+         read32(p, SG_SMMU, SG_S2CR0) == 0 && read32(p, SG_SMMU, 0) == cr0 &&
+         read32(p, SG_SMMU, SG_GR1_CBA2R0) == 1 &&
+-        (!s->matching || read32(p, SG_SMMU, SG_SMR0) == BIT(31));
++        (!s->matching || read32(p, SG_SMMU, SG_SMR0) == s->smr_use);
+     trace(p, "owned CB0 TTBR/control/stream", (uint32_t)ttbr,
+         read32(p, SG_SMMU, SG_CB), read32(p, SG_SMMU, SG_S2CR0));
+     return ok;
