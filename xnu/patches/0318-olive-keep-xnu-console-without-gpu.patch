@@ -1,0 +1,21 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1270,10 +1270,18 @@
+ 		console_only = 0;
+ 		PE_parse_boot_argn("sweetfb_console", &console_only, sizeof(console_only));
+ 	}
++#if defined(SANTONI)
++	/* Santoni writes the console directly into panel memory and has no
++	 * fConsShown shadow (that path is topaz-only). Without GPU the iOS
++	 * surfaces are black, so keep the panel on the kernel console instead
++	 * of letting the first backboardd swap overwrite it. */
++	if (console_only > 0) return;
++#else
+ 	if (console_only > 0 && fConsShown) {
+ 		(void)mask;
+ 		return;
+ 	}
++#endif
+ 	fConsShown = false;
+ #if defined(SANTONI)
+     if (gpuPresent(rec)) return;
