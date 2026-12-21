@@ -1,0 +1,94 @@
+diff --git a/bsd/dev/santoni_gpu.c b/bsd/dev/santoni_gpu.c
+index 449a47d..19edd0f 100644
+--- a/bsd/dev/santoni_gpu.c
++++ b/bsd/dev/santoni_gpu.c
+@@ -29,6 +29,7 @@
+ #include "santoni_gpu_launch.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
+ extern void CleanPoC_DcacheRegion_Force(vm_offset_t, size_t);
+ extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
+ extern bool pmap_santoni_pas_cache_control(ppnum_t, unsigned int, unsigned int);
+@@ -178,11 +179,22 @@ static bool io_map(void *ctx, enum sgpu_block block, uint32_t pa, uint32_t bytes
+     static const uint32_t lengths[SG_BLOCKS] = {0x1000,0x1000,0x1000,0x1000,0x40000,0x10000};
+     if ((unsigned)block >= SG_BLOCKS || pa != sgpu_block_pa[block] || bytes != lengths[block])
+         return false;
+-    if (!sg.maps[block]) sg.maps[block] = ml_io_map(pa, bytes);
++    if (!sg.maps[block]) {
++        /* Linux devm_ioremap() maps the GPU register block Device-nGnRE
++         * (Linux PROT_DEVICE_nGnRE, MAIR 0x04). ml_io_map() uses VM_WIMG_IO,
++         * which this ARM64 pmap turns into Device-nGnRnE (MAIR 0x00) for
++         * non-DRAM addresses. Use the XNU posting attribute whose MAIR byte
++         * is also 0x04 (Device-nGnRE) for the GPU aperture, so the CPU's bus
++         * transaction class matches the reference driver exactly. */
++        if (block == SG_GPU)
++            sg.maps[block] = ml_io_map_unmappable(pa, bytes, VM_WIMG_POSTED);
++        else
++            sg.maps[block] = ml_io_map(pa, bytes);
++    }
+     sg.sizes[block] = bytes;
+     if (block == SG_GPU && sg.maps[block]) {
+-        printf("SANTONI GPU: GPU map va/pa/pa+v %lx %x %x\n",
+-            (unsigned long)sg.maps[block],
++        printf("SANTONI GPU: GPU map attr=%x va/pa/pa+v %lx %x %x\n",
++            (unsigned)VM_WIMG_POSTED, (unsigned long)sg.maps[block],
+             (uint32_t)pmap_find_phys(kernel_pmap, sg.maps[block]) << 12,
+             (uint32_t)pmap_find_phys(kernel_pmap, sg.maps[block] + SG_VBIF_VERSION) << 12);
+     }
+diff --git a/bsd/dev/santoni_gpu_core.c b/bsd/dev/santoni_gpu_core.c
+index 5ee8797..265351f 100644
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -547,8 +547,10 @@ static bool __attribute__((noinline)) sgpu_power(struct probe *p)
+      * GX power-up (Linux gdsc_enable() enables CX's core clock first). The old
+      * XO / 1 root with CBCR=0x6ff1 and branch off during GX power-up left the
+      * first GPU read aborting in sgpu_io_read32(). */
++    trace(p, "GCC GX domain misc inherited", read32(p, SG_MISC, 0xc), 0, 0);
+     if (!change(p, SG_MISC, 0xc, 1, 0)) return false;
+     wait_us(p, 2);
++    trace(p, "GCC GX domain misc clamp off", read32(p, SG_MISC, 0xc), 0, 0);
+     /* Clear HW_CONTROL (bit1) and SW_OVERRIDE (bit2) like gdsc_probe does;
+      * inherited values are already clear, but do not rely on that. */
+     const uint32_t waits = 0x00fff000u;
+@@ -563,11 +565,16 @@ static bool __attribute__((noinline)) sgpu_power(struct probe *p)
+         return false;
+     trace(p, "GCC CX PWR_ON; root RCG next", read32(p, SG_CC, CC_CX),
+         command, read32(p, SG_CC, CC_CFG));
+-    /* Linux rcg set_rate: force-enable the root for the update, program
+-     * CFG_RCGR SRC_SEL=GPLL0 DIV=2 (0x103), then clear force-enable. */
++    /* Linux rcg_clk_set_rate: force-enable the root for the update, program
++     * CFG_RCGR SRC_SEL=GPLL0 DIV=2 (0x103), update, then clear force-enable
++     * (rcg_clear_force_enable) before touching the GX domain. The root is
++     * therefore NOT force-enabled during GX power-up: with all branch gates
++     * still off its feedback leaves the root off until the branches come up. */
+     if (!change(p, SG_CC, CC_CMD, 2, 2) ||
+         !poll(p, SG_CC, CC_CMD, BIT(31), 0, 10000) ||
+-        !change(p, SG_CC, CC_CFG, CC_CFG_MASK, 0x103u) || !update_rcg(p)) return false;
++        !change(p, SG_CC, CC_CFG, CC_CFG_MASK, 0x103u) || !update_rcg(p) ||
++        !change(p, SG_CC, CC_CMD, 2, 0)) return false;
++    wait_us(p, 100); /* Linux RCG_FORCE_DISABLE_DELAY_US */
+     trace(p, "GCC root RCG ready; GX next", read32(p, SG_CC, CC_CMD),
+         read32(p, SG_CC, CC_CFG), read32(p, SG_CC, CC_GX));
+     p->gx_touched = true; /* even a failed/partial GX enable may leave an unknown engine */
+@@ -583,15 +590,16 @@ static bool __attribute__((noinline)) sgpu_power(struct probe *p)
+     static const uint32_t tcu[] = {0x18, 0x20};
+     for (unsigned i = 0; i < COUNT(tcu); i++)
+         if (!poll(p, SG_TCU, tcu[i], BIT(31), 0, 10000)) return false;
++    trace(p, "GCC TCU CBCRs", read32(p, SG_TCU, 0x18),
++        read32(p, SG_TCU, 0x20), read32(p, SG_TCU, 0x10));
+     static const uint32_t branches[] = {0x4c, 0x40, 0x30, 0x34, 0x28, 0x20};
+     for (unsigned i = 0; i < COUNT(branches); i++) {
+         if (!change(p, SG_CC, branches[i], 1, 1) ||
+             !branch_state(p, branches[i], true)) return false;
+     }
+-    /* Keep the root force-enabled through GX and branch bring-up; clear it
+-     * once all branches are on so their feedback owns the root like Linux. */
+-    if (!change(p, SG_CC, CC_CMD, 2, 0) ||
+-        !poll(p, SG_CC, CC_CMD, BIT(31), 0, 10000)) return false;
++    /* Branch gates now drive the root RCG feedback like Linux; verify the
++     * root came on without leaving the force-enable bit set. */
++    if (!poll(p, SG_CC, CC_CMD, BIT(31), 0, 10000)) return false;
+     trace(p, "GCC GPU branches A", read32(p, SG_CC, 0x20),
+         read32(p, SG_CC, 0x28), read32(p, SG_CC, 0x40));
+     trace(p, "GCC GPU branches B", read32(p, SG_CC, 0x4c),
