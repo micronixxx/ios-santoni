@@ -145,6 +145,8 @@ class DriverTests(unittest.TestCase):
         self.assertNotIn('smc #', portable)
         return (f'/* Adapter SHA256: {hashlib.sha256(self.adapter.encode()).hexdigest()} */\n'
                 + portable + '\n' + source_function(self.adapter, 'sgpu_scm_capability_probe')
+                + '\nstatic void sgpu_smmu_cx_resume(void *ctx){(void)ctx;}\n'
+                + 'static void sgpu_gpubw_vote(void *ctx, bool active){(void)ctx;(void)active;}\n'
                 + '\n' + source_function(self.adapter, 'sgpu_stock_options')
                 + '\n' + source_function(self.adapter, 'sgpu_pixel_options')
                 + '\n' + source_function(self.adapter, 'sgpu_g3_options')

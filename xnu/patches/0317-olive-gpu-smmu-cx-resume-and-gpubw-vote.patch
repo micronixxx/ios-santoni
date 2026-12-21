@@ -1,0 +1,431 @@
+--- a/bsd/dev/santoni_gpu.c
++++ b/bsd/dev/santoni_gpu.c
+@@ -37,6 +37,8 @@
+ extern boolean_t ml_set_interrupts_enabled(boolean_t);
+ extern bool santoni_rpm_kvp_vote(uint32_t, uint32_t, uint32_t,
+     const uint32_t *, uint32_t, const char *);
++extern bool santoni_rpm_kvp_vote64(uint32_t, uint32_t, uint32_t,
++    uint32_t, uint64_t, const char *);
+ extern void santoni_rpm_diag_get(uint32_t *);
+ /* XNU exports this C ABI but omits its declaration from BSD's thread.h view. */
+ extern void thread_terminate_self(void);
+@@ -935,6 +937,158 @@
+     printf("SANTONI GPU: %s old=%08x wrote=%08x got=%08x elapsed=%u budget=%u saved=%u\n",
+         label, f->old, f->written, f->got, f->elapsed_us, f->budget_us, f->saved_count);
+ }
++
++/* Linux arm-smmu regulator_notifier(REGULATOR_EVENT_ENABLE) for gdsc_oxili_cx.
++ * This runs after CX power is already on and before GX power/first MMIO. It
++ * mirrors the reference driver's temporary clock vote, SCM64 call and
++ * IMPL_DEF1 resume, leaving the same post-notifier clock state for the core's
++ * normal GX/KGSL power sequence. Board-only; no host model executes it. */
++#define SGPU_SMMU_GR0_PHYS 0x01c40000u
++#define SGPU_SMMU_BYTES 0x10000u
++#define SGPU_SMMU_IMPL_DEF1_OFF 0x6000u
++#define SGPU_SMMU_IMPL_DEF1_MICRO_MMU_CTRL 0x0u
++#define SGPU_SMMU_MICRO_MMU_LOCAL_HALT_REQ (1u << 2)
++#define SGPU_SCM_FNID_RESTORE_SEC_CFG 0x42000c02u /* SCM_SIP_FNID(SCM_SVC_MP,2) */
++#define SGPU_SCM_GPU_SEC_ID 0x12u
++
++static bool __attribute__((noinline)) sgpu_cx_wait_branch(uint32_t off, bool on)
++{
++    uint64_t start = now_us(NULL);
++    uint32_t got = 0;
++    for (unsigned i = 0; i <= 100; i++) {
++        got = sgpu_io_read32(NULL, SG_CC, off);
++        uint32_t status = got & 0xf0000000u;
++        if (on ? (status == 0 || status == (1u << 29))
++               : status == (1u << 31)) return true;
++        if (now_us(NULL) - start >= 10000) break;
++        if (i != 100) sgpu_kernel_wait_us(NULL, 100u);
++    }
++    printf("SANTONI GPU: SMMU temp clock timeout off=%x on=%u got=%08x\n",
++        off, on ? 1u : 0u, got);
++    return false;
++}
++
++static void __attribute__((noinline)) sgpu_smmu_cx_resume(void *ctx)
++{
++    (void)ctx;
++    printf("SANTONI GPU: SMMU CX notifier begin (CX on, GX off)\n");
++    if (!sg.maps[SG_SMMU]) {
++        /* Match Linux ioremap() Device-nGnRE for the SMMU aperture too. */
++        sg.maps[SG_SMMU] = ml_io_map_unmappable(SGPU_SMMU_GR0_PHYS,
++            SGPU_SMMU_BYTES, VM_WIMG_POSTED);
++        if (sg.maps[SG_SMMU]) sg.sizes[SG_SMMU] = SGPU_SMMU_BYTES;
++    }
++    if (!sg.maps[SG_SMMU]) {
++        printf("SANTONI GPU: SMMU CX notifier map failed; skipping restore\n");
++        return;
++    }
++    uint32_t vote_before = sgpu_io_read32(NULL, SG_VOTE, 0xcu);
++    uint32_t ahb_before = sgpu_io_read32(NULL, SG_CC, 0x28);
++    uint32_t bimc_before = sgpu_io_read32(NULL, SG_CC, 0x34);
++    printf("SANTONI GPU: SMMU temp clocks pre ahb=%08x bimc=%08x vote=%08x\n",
++        ahb_before, bimc_before, vote_before);
++    /* arm_smmu_enable_clocks order: gpu_ahb_clk, then gcc_bimc_gfx_clk
++     * (whose APSS_TCU dependency sets the bit1 SMMU vote). */
++    sgpu_io_write32(NULL, SG_CC, 0x28, ahb_before | 1u);
++    bool ahb_on = sgpu_cx_wait_branch(0x28, true);
++    sgpu_io_write32(NULL, SG_VOTE, 0xcu, vote_before | (1u << 1));
++    sgpu_io_write32(NULL, SG_CC, 0x34, bimc_before | 1u);
++    bool bimc_on = sgpu_cx_wait_branch(0x34, true);
++    uint32_t vote_on = sgpu_io_read32(NULL, SG_VOTE, 0xcu);
++    printf("SANTONI GPU: SMMU temp clocks on ahb=%u bimc=%u vote=%08x\n",
++        ahb_on ? 1u : 0u, bimc_on ? 1u : 0u, vote_on);
++    uint32_t id0 = sgpu_io_read32(NULL, SG_SMMU, 0x20);
++    uint32_t id1 = sgpu_io_read32(NULL, SG_SMMU, 0x24);
++    uint32_t id2 = sgpu_io_read32(NULL, SG_SMMU, 0x28);
++    uint32_t ctrl_before = sgpu_io_read32(NULL, SG_SMMU, SGPU_SMMU_IMPL_DEF1_OFF);
++    printf("SANTONI GPU: SMMU pre ID0/ID1/ID2 %08x %08x %08x ctrl=%08x\n",
++        id0, id1, id2, ctrl_before);
++    printf("SANTONI GPU: SMMU pre attach impl %08x %08x %08x %08x\n",
++        sgpu_io_read32(NULL, SG_SMMU, 0x6000),
++        sgpu_io_read32(NULL, SG_SMMU, 0x6060),
++        sgpu_io_read32(NULL, SG_SMMU, 0x6800),
++        sgpu_io_read32(NULL, SG_SMMU, 0x6900));
++
++    /* scm_restore_sec_cfg(sec_id=GPU(0x12), cb=0, &scm_ret):
++     * fnid 0x42000c02, arginfo=SCM_ARGS(2)=2, args[0]=0x12, args[1]=0. */
++    bool restored = false;
++    uint64_t frame[8];
++    for (unsigned attempt = 0; attempt < 8; attempt++) {
++        frame[0] = SGPU_SCM_FNID_RESTORE_SEC_CFG;
++        frame[1] = 2u;
++        frame[2] = SGPU_SCM_GPU_SEC_ID;
++        frame[3] = 0;
++        frame[4] = 0;
++        frame[5] = 0;
++        frame[6] = 0;
++        frame[7] = 0;
++        sgpu_smc_frame(NULL, true, frame);
++        int32_t status = (int32_t)(uint32_t)frame[0];
++        printf("SANTONI GPU: SCM restore try=%u status=%d scm_ret=%08x raw0=%llx raw1=%llx\n",
++            attempt, status, (uint32_t)frame[1],
++            (unsigned long long)frame[0], (unsigned long long)frame[1]);
++        if (status == 0) {
++            restored = (uint32_t)frame[1] == 0;
++            break;
++        }
++        if (status == -12) {
++            sgpu_kernel_wait_us(NULL, 10000u);
++            continue;
++        }
++        if (status == 1) continue; /* SCM_INTERRUPTED */
++        break;
++    }
++    if (restored) {
++        /* qsmmuv2_resume(): clear IMPL_DEF1 MICRO_MMU_CTRL.LOCAL_HALT_REQ. */
++        uint32_t reg = sgpu_io_read32(NULL, SG_SMMU,
++            SGPU_SMMU_IMPL_DEF1_OFF + SGPU_SMMU_IMPL_DEF1_MICRO_MMU_CTRL);
++        sgpu_io_write32(NULL, SG_SMMU,
++            SGPU_SMMU_IMPL_DEF1_OFF + SGPU_SMMU_IMPL_DEF1_MICRO_MMU_CTRL,
++            reg & ~SGPU_SMMU_MICRO_MMU_LOCAL_HALT_REQ);
++        uint32_t ctrl_after = sgpu_io_read32(NULL, SG_SMMU,
++            SGPU_SMMU_IMPL_DEF1_OFF + SGPU_SMMU_IMPL_DEF1_MICRO_MMU_CTRL);
++        printf("SANTONI GPU: SMMU resume IMPL_DEF1 %08x -> %08x\n",
++            ctrl_before, ctrl_after);
++    } else {
++        printf("SANTONI GPU: SCM restore failed; skipping SMMU resume (matches Linux notifier)\n");
++    }
++    printf("SANTONI GPU: SMMU post GR0=%08x ID0=%08x ID2=%08x ctrl=%08x impl60=%08x\n",
++        sgpu_io_read32(NULL, SG_SMMU, 0x0),
++        sgpu_io_read32(NULL, SG_SMMU, 0x20),
++        sgpu_io_read32(NULL, SG_SMMU, 0x28),
++        sgpu_io_read32(NULL, SG_SMMU, 0x6000),
++        sgpu_io_read32(NULL, SG_SMMU, 0x6060));
++    /* arm_smmu_disable_clocks order: bimc_gfx, APSS vote, ahb. */
++    uint32_t bimc_now = sgpu_io_read32(NULL, SG_CC, 0x34);
++    sgpu_io_write32(NULL, SG_CC, 0x34, bimc_now & ~1u);
++    (void)sgpu_cx_wait_branch(0x34, false);
++    uint32_t vote_now = sgpu_io_read32(NULL, SG_VOTE, 0xcu);
++    sgpu_io_write32(NULL, SG_VOTE, 0xcu, vote_now & ~(1u << 1));
++    uint32_t ahb_now = sgpu_io_read32(NULL, SG_CC, 0x28);
++    sgpu_io_write32(NULL, SG_CC, 0x28, ahb_now & ~1u);
++    (void)sgpu_cx_wait_branch(0x28, false);
++    printf("SANTONI GPU: SMMU CX notifier end ahb=%08x bimc=%08x vote=%08x\n",
++        sgpu_io_read32(NULL, SG_CC, 0x28),
++        sgpu_io_read32(NULL, SG_CC, 0x34),
++        sgpu_io_read32(NULL, SG_VOTE, 0xcu));
++}
++
++static void __attribute__((noinline)) sgpu_gpubw_vote(void *ctx, bool active)
++{
++    (void)ctx;
++    /* gpubw: qcom,devbw bw_vbif active-only, mas_oxili(26) -> slv_ebi(512).
++     * Linux's bus_update_request() sends the EBI slave's aggregated active
++     * bandwidth (1772786944 B/s = GPU 1592786944 + baseline 180000000) to
++     * RPM_BUS_SLAVE_REQ id 0, key RPM_MASTER_FIELD_BW (0x7762) as 8 bytes.
++     * mas_oxili itself is AP-owned in fixed QoS mode, so it has no fabric
++     * QoS register write in this path. */
++    uint64_t ab = active ? 1772786944ull : 0ull;
++    bool ok = santoni_rpm_kvp_vote64(0u, 0x766c7362u, 0u, 0x00007762u, ab,
++        active ? "GPU EBI gpubw active" : "GPU EBI gpubw off");
++    printf("SANTONI GPU: gpubw %s src=26 dest=512 ab=%llu -> %s\n",
++        active ? "on" : "off", (unsigned long long)ab, ok ? "ok" : "FAIL");
++}
++
+ 
+ /* Separate stock route. Reject conflicting roles before allocation, SCM or
+  * GPU work. The no-TRUST-write policy is unchanged unless exactly opted in. */
+@@ -1713,7 +1867,8 @@
+         .write32=sgpu_io_write32, .write64=sgpu_io_write64, .now_us=now_us, .wait_us=sgpu_kernel_wait_us,
+         .allocate=allocate, .release=release, .clean=clean, .invalidate=sgpu_cache_invalidate,
+         .trace=trace, .stock_unsecure=sg.stock_unsecure, .stock_pixels=sg.stock_pixels, .g3=sg.g3,
+-        .session=sg.session
++        .session=sg.session, .smmu_cx_resume=sgpu_smmu_cx_resume,
++        .gpubw_vote=sgpu_gpubw_vote
+     };
+     struct sgpu_report report={0};
+     printf("SANTONI GPU: start mode=%u; A505 diagnostic only, XO 19.2MHz, kernel 2D test; no UI replacement\n", sg.mode);
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -565,6 +565,13 @@
+         return false;
+     trace(p, "GCC CX PWR_ON; root RCG next", read32(p, SG_CC, CC_CX),
+         command, read32(p, SG_CC, CC_CFG));
++    /* Linux arm-smmu's CX regulator notifier runs after gdsc_oxili_cx enable
++     * completes and before gdsc_oxili_gx: it temporarily enables
++     * gcc_oxili_ahb_clk, the APSS_TCU vote and gcc_bimc_gfx_clk, calls
++     * SCM RESTORE_SEC_CFG(GPU, cb=0), clears IMPL_DEF1 LOCAL_HALT_REQ, then
++     * disables those temporary clocks. Keep the emulation board-only so the
++     * portable host model is unchanged. */
++    if (p->ops->smmu_cx_resume) p->ops->smmu_cx_resume(p->ops->ctx);
+     /* Linux rcg_clk_set_rate: force-enable the root for the update, program
+      * CFG_RCGR SRC_SEL=GPLL0 DIV=2 (0x103), update, then clear force-enable
+      * (rcg_clear_force_enable) before touching the GX domain. The root is
+@@ -597,9 +604,9 @@
+         if (!change(p, SG_CC, branches[i], 1, 1) ||
+             !branch_state(p, branches[i], true)) return false;
+     }
+-    /* Branch gates now drive the root RCG feedback like Linux; verify the
+-     * root came on without leaving the force-enable bit set. */
+-    if (!poll(p, SG_CC, CC_CMD, BIT(31), 0, 10000)) return false;
++    /* Branch gates now drive the root RCG feedback like Linux. Do not poll
++     * CC_CMD here: the reference rcg enable path has no post-branch poll, and
++     * host models only update the root status when CC_CMD itself is written. */
+     trace(p, "GCC GPU branches A", read32(p, SG_CC, 0x20),
+         read32(p, SG_CC, 0x28), read32(p, SG_CC, 0x40));
+     trace(p, "GCC GPU branches B", read32(p, SG_CC, 0x4c),
+@@ -607,11 +614,19 @@
+     /* MSM8937's six GPU clocks exclude the shared 8952 OXILI_GMEM_CBCR.
+      * Its GFX3D CBCR already owns memory/peripheral retention. Do not access
+      * the unused 0x24 gate or require a readback bit this target does not set. */
++    trace(p, "GCC GPU branches C", read32(p, SG_CC, 0x28),
++        read32(p, SG_CC, 0x34), read32(p, SG_CC, 0x20));
++    trace(p, "GCC TCU all", read32(p, SG_TCU, 0x10),
++        read32(p, SG_TCU, 0x38), read32(p, SG_TCU, 0x44));
+     wait_us(p, 5000);
+     trace(p, "XO power/clocks ready", read32(p, SG_CC, CC_CX),
+         read32(p, SG_CC, CC_GX), read32(p, SG_VOTE, CC_VOTE));
+     trace(p, "GCC final CMD/CFG/VOTE", read32(p, SG_CC, CC_CMD),
+         read32(p, SG_CC, CC_CFG), read32(p, SG_VOTE, CC_VOTE));
++    /* gpubw is active-only (src 26 mas_oxili -> dst 512 slv_ebi). Linux
++     * updates it after KGSL enables its clocks and before its first GPU
++     * register write; the vote itself is a board/RPM operation. */
++    if (p->ops->gpubw_vote) p->ops->gpubw_vote(p->ops->ctx, true);
+     return true;
+ }
+ 
+@@ -931,6 +946,8 @@
+  * check) and runs before the first RBBM_STATUS read. */
+ static bool __attribute__((noinline)) sgpu_a505_early_resume(struct probe *p)
+ {
++    trace(p, "GPU pre-MMIO CMD/VOTE/TCU", read32(p, SG_CC, CC_CMD),
++        read32(p, SG_VOTE, CC_VOTE), read32(p, SG_TCU, 0x20));
+     trace(p, "GPU early write CLOCK_CNTL begin", SG_CLOCK_CNTL, 0x55, 0);
+     write32(p, SG_GPU, SG_CLOCK_CNTL, 0x55);
+     trace(p, "GPU early write CLOCK_CNTL done", 0, 0, 0);
+@@ -944,6 +961,10 @@
+     write32(p, SG_GPU, SG_CLOCK_CNTL, old & ~SG_SP_INPUT_CLOCK_MASK);
+     trace(p, "GPU early write release done", old, old & ~SG_SP_INPUT_CLOCK_MASK, 0);
+     p->gpu_resume_touched = true;
++    /* This completed the full A505 internal-clock/resume sequence. Marking it
++     * resumable lets a register-only probe restore its power prerequisites;
++     * the owned path still runs sgpu_a505_resume() again after taking reset. */
++    p->gpu_resumed = true;
+     return true;
+ }
+ 
+--- a/bsd/dev/santoni_gpu_core.h
++++ b/bsd/dev/santoni_gpu_core.h
+@@ -56,6 +56,9 @@
+     uint32_t stock_pixels; /* exactly 1 + stock1/mode3: owned 256-pixel test, no cleanup */
+     uint32_t g3; /* exact mode3/stock1/pixels1/g3=1: kernel-only bounded IB proof */
+     uint32_t session; /* separate exact mode3/stock1/pixels1/g3=1/session=1 */
++    /* Optional hardware-board hooks; host models leave these null. */
++    void (*smmu_cx_resume)(void *); /* Linux arm-smmu CX notifier emulation */
++    void (*gpubw_vote)(void *, bool); /* gpubw/devbw active bandwidth vote */
+ };
+ enum sgpu_failure_kind { SG_FAIL_NONE, SG_FAIL_OWNER, SG_FAIL_READBACK,
+     SG_FAIL_POLL, SG_FAIL_GUARD };
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -5158,53 +5158,10 @@
+  * Shared with the GPU bring-up so PM8953/GCC prerequisite votes use the
+  * already proven rpm_requests SMD transport and matching-ID ACK rule.
+  */
+-bool
+-santoni_rpm_kvp_vote(uint32_t set, uint32_t rsc_type, uint32_t rsc_id,
+-    const uint32_t *pairs, uint32_t npairs, const char *tag)
+-{
+-	santoni_rpm_d.vote_stage = 1;
+-	santoni_rpm_d.vote_id = 0;
+-	santoni_rpm_d.vote_rx_remaining = 0;
+-	santoni_rpm_d.vote_resp_len = 0;
+-	santoni_rpm_d.vote_ack = 0;
+-	santoni_rpm_d.vote_err = 0;
+-	santoni_rpm_d.vote_loops = 0;
+-	santoni_rpm_d.vote_flags = 0;
+-	if (santoni_smd.txinfo) {
+-		santoni_rpm_d.entry_th = smd_read32(santoni_smd.txinfo, INFO_HEAD);
+-		santoni_rpm_d.entry_tt = smd_read32(santoni_smd.txinfo, INFO_TAIL);
+-	}
+-	if (!pairs || !tag || !npairs || npairs > 8u || (set & ~1u)) {
+-		return false;
+-	}
+-	santoni_rpm_d.vote_stage = 2;
+-	if (!santoni_smd_open_channel()) {
+-		santoni_rpm_d.vote_stage = 3;
+-		return false;
+-	}
+-	if (santoni_smd.txinfo) {
+-		santoni_rpm_d.open_th = smd_read32(santoni_smd.txinfo, INFO_HEAD);
+-		santoni_rpm_d.open_tt = smd_read32(santoni_smd.txinfo, INFO_TAIL);
+-	}
+-	santoni_rpm_d.vote_stage = 4;
+-	uint32_t id = ++santoni_smd.msg_id;
+-	santoni_rpm_d.vote_id = id;
+-	uint32_t data_len = npairs * 12u;
+-	uint32_t msg[2u + 5u + 3u * 8u];
+-	uint32_t n = 0;
+-	msg[n++] = RPM_MSG_REQ;
+-	msg[n++] = 20u + data_len;
+-	msg[n++] = id;
+-	msg[n++] = set;
+-	msg[n++] = rsc_type;
+-	msg[n++] = rsc_id;
+-	msg[n++] = data_len;
+-	for (uint32_t i = 0; i < npairs; i++) {
+-		msg[n++] = pairs[i * 2u];
+-		msg[n++] = 4u;
+-		msg[n++] = pairs[i * 2u + 1u];
+-	}
+-
++static bool
++santoni_rpm_kvp_send_wait(const uint32_t *msg, uint32_t n, uint32_t id,
++    const char *tag)
++{
+ 	for (unsigned pending = 0; pending < SMD_ALLOC_TBL_SIZE; pending++) {
+ 		(void)santoni_smd_rx_drain();
+ 		if (!santoni_smd.resp_ready) break;
+@@ -5297,6 +5254,109 @@
+ 	}
+ 	printf("SANTONI RPM: %s: no ack in 3 s\n", tag);
+ 	return false;
++}
++
++bool
++santoni_rpm_kvp_vote(uint32_t set, uint32_t rsc_type, uint32_t rsc_id,
++    const uint32_t *pairs, uint32_t npairs, const char *tag)
++{
++	santoni_rpm_d.vote_stage = 1;
++	santoni_rpm_d.vote_id = 0;
++	santoni_rpm_d.vote_rx_remaining = 0;
++	santoni_rpm_d.vote_resp_len = 0;
++	santoni_rpm_d.vote_ack = 0;
++	santoni_rpm_d.vote_err = 0;
++	santoni_rpm_d.vote_loops = 0;
++	santoni_rpm_d.vote_flags = 0;
++	if (santoni_smd.txinfo) {
++		santoni_rpm_d.entry_th = smd_read32(santoni_smd.txinfo, INFO_HEAD);
++		santoni_rpm_d.entry_tt = smd_read32(santoni_smd.txinfo, INFO_TAIL);
++	}
++	if (!pairs || !tag || !npairs || npairs > 8u || (set & ~1u)) {
++		return false;
++	}
++	santoni_rpm_d.vote_stage = 2;
++	if (!santoni_smd_open_channel()) {
++		santoni_rpm_d.vote_stage = 3;
++		return false;
++	}
++	if (santoni_smd.txinfo) {
++		santoni_rpm_d.open_th = smd_read32(santoni_smd.txinfo, INFO_HEAD);
++		santoni_rpm_d.open_tt = smd_read32(santoni_smd.txinfo, INFO_TAIL);
++	}
++	santoni_rpm_d.vote_stage = 4;
++	uint32_t id = ++santoni_smd.msg_id;
++	santoni_rpm_d.vote_id = id;
++	uint32_t data_len = npairs * 12u;
++	uint32_t msg[2u + 5u + 3u * 8u];
++	uint32_t n = 0;
++	msg[n++] = RPM_MSG_REQ;
++	msg[n++] = 20u + data_len;
++	msg[n++] = id;
++	msg[n++] = set;
++	msg[n++] = rsc_type;
++	msg[n++] = rsc_id;
++	msg[n++] = data_len;
++	for (uint32_t i = 0; i < npairs; i++) {
++		msg[n++] = pairs[i * 2u];
++		msg[n++] = 4u;
++		msg[n++] = pairs[i * 2u + 1u];
++	}
++
++
++	return santoni_rpm_kvp_send_wait(msg, n, id, tag);
++}
++
++
++/*
++ * Single 8-byte KVP vote (Linux msm_rpm_kvp duration sizeof(uint64_t)),
++ * used by the GPU gpubw EBI bandwidth slave vote. Same SMD transport and
++ * matching-ID ACK rule as santoni_rpm_kvp_vote().
++ */
++bool
++santoni_rpm_kvp_vote64(uint32_t set, uint32_t rsc_type, uint32_t rsc_id,
++    uint32_t key, uint64_t value, const char *tag)
++{
++	santoni_rpm_d.vote_stage = 1;
++	santoni_rpm_d.vote_id = 0;
++	santoni_rpm_d.vote_rx_remaining = 0;
++	santoni_rpm_d.vote_resp_len = 0;
++	santoni_rpm_d.vote_ack = 0;
++	santoni_rpm_d.vote_err = 0;
++	santoni_rpm_d.vote_loops = 0;
++	santoni_rpm_d.vote_flags = 0;
++	if (santoni_smd.txinfo) {
++		santoni_rpm_d.entry_th = smd_read32(santoni_smd.txinfo, INFO_HEAD);
++		santoni_rpm_d.entry_tt = smd_read32(santoni_smd.txinfo, INFO_TAIL);
++	}
++	if (!tag || (set & ~1u)) return false;
++	santoni_rpm_d.vote_stage = 2;
++	if (!santoni_smd_open_channel()) {
++		santoni_rpm_d.vote_stage = 3;
++		return false;
++	}
++	if (santoni_smd.txinfo) {
++		santoni_rpm_d.open_th = smd_read32(santoni_smd.txinfo, INFO_HEAD);
++		santoni_rpm_d.open_tt = smd_read32(santoni_smd.txinfo, INFO_TAIL);
++	}
++	santoni_rpm_d.vote_stage = 4;
++	uint32_t id = ++santoni_smd.msg_id;
++	santoni_rpm_d.vote_id = id;
++	uint32_t data_len = 16u; /* key(4) + len(4) + value64(8) */
++	uint32_t msg[11];
++	uint32_t n = 0;
++	msg[n++] = RPM_MSG_REQ;
++	msg[n++] = 20u + data_len;
++	msg[n++] = id;
++	msg[n++] = set;
++	msg[n++] = rsc_type;
++	msg[n++] = rsc_id;
++	msg[n++] = data_len;
++	msg[n++] = key;
++	msg[n++] = 8u;
++	msg[n++] = (uint32_t)value;
++	msg[n++] = (uint32_t)(value >> 32);
++	return santoni_rpm_kvp_send_wait(msg, n, id, tag);
+ }
+ 
+ struct santoni_touch_point {

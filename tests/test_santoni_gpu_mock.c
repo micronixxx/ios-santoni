@@ -54,7 +54,11 @@ static bool map(void *ctx, enum sgpu_block b, uint32_t pa, uint32_t n)
         assert((m->regs[SG_CC][0x44/4]&B(31)) && (m->regs[SG_CC][0x1c/4]&B(31)));
         assert(!(m->regs[SG_MISC][3]&1));
         assert((m->regs[SG_CC][1]&0x371f)==0x103); /* GPLL0 / 2: 400 MHz */
-        assert((m->regs[SG_VOTE][3]&14)==14);
+        assert((m->regs[SG_VOTE][3]&(B(1)|B(2)))==(B(1)|B(2)));
+        if(b==SG_GPU)
+            assert(!(m->regs[SG_VOTE][3]&(B(3)|B(12)|B(13)))); /* SMMU_CFG/GTCU_AHB/GFX_TBU are unvoted before first GPU MMIO */
+        else
+            assert((m->regs[SG_VOTE][3]&(B(3)|B(12)|B(13)))==(B(3)|B(12)|B(13)));
         const unsigned br[]={0x20,0x28,0x30,0x34,0x40,0x4c};
         for(unsigned i=0;i<6;i++) assert(!(m->regs[SG_CC][br[i]/4]&B(31)));
     }
