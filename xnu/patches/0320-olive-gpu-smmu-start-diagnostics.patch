@@ -1,0 +1,98 @@
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -807,46 +807,71 @@
+     s->mair1 = read32(p, SG_SMMU, SG_CB_MAIR0 + 4);
+     s->ttbr0 = p->ops->read64(p->ops->ctx, SG_SMMU, SG_CB_TTBR0);
+     s->ttbr1 = p->ops->read64(p->ops->ctx, SG_SMMU, SG_CB_TTBR1);
++    trace(p, "SMMU inherited CR0/SMR/S2CR", s->cr0, s->smr, s->s2cr);
++    trace(p, "SMMU inherited CBAR/CBA2R/CB", s->cbar, s->cba2r, s->sctlr);
++    trace(p, "SMMU inherited TCR/TCR2/MAIR0", s->tcr, s->tcr2, s->mair0);
++    trace(p, "SMMU inherited MAIR1/TTBR0lo/0hi", s->mair1, (uint32_t)s->ttbr0,
++        (uint32_t)(s->ttbr0 >> 32));
++    trace(p, "SMMU inherited TTBR1lo/1hi", (uint32_t)s->ttbr1,
++        (uint32_t)(s->ttbr1 >> 32), 0);
+     /* Do not rewrite a valid match for another stream or another CB. */
+     if ((s->matching && (s->smr & BIT(31)) && (s->smr & 0x7fff7fffu)) ||
+-        ((s->sctlr & 1u) && (s->cbar & (3u << 16)) != BIT(16))) return false;
++        ((s->sctlr & 1u) && (s->cbar & (3u << 16)) != BIT(16))) {
++        trace(p, "SMMU owner precheck A failed", s->matching, s->smr, s->cbar);
++        return false;
++    }
+     if (s->matching) {
+         for (unsigned i = 1; i < (id0 & 0xffu); i++) {
+             uint32_t match = read32(p, SG_SMMU, SG_SMR0 + i * 4);
+             if (!(match & BIT(31))) continue;
+             uint32_t mask = (match >> 16) & 0x7fffu, id = match & 0x7fffu;
+             uint32_t route = read32(p, SG_SMMU, SG_S2CR0 + i * 4);
+-            if (!(id & ~mask) || (!(route & (3u << 16)) && !(route & 0xffu)))
++            if (!(id & ~mask) || (!(route & (3u << 16)) && !(route & 0xffu))) {
++                trace(p, "SMMU owner precheck B failed", i, match, route);
+                 return false; /* no duplicate SID0 match or other owner of CB0 */
++            }
+         }
+     } else {
+         unsigned sid_bits = (id0 >> 9) & 15u;
+-        if (sid_bits > 8) return false; /* S2CRs must fit the reviewed GR0 page */
++        if (sid_bits > 8) { trace(p, "SMMU owner precheck C sid_bits", id0, sid_bits, 0); return false; } /* S2CRs must fit the reviewed GR0 page */
+         for (unsigned sid = 1; sid < (1u << sid_bits); sid++) {
+             uint32_t route = read32(p, SG_SMMU, SG_S2CR0 + sid * 4);
+-            if (!(route & (3u << 16)) && !(route & 0xffu))
++            if (!(route & (3u << 16)) && !(route & 0xffu)) {
++                trace(p, "SMMU owner precheck D sid/route", sid, route, 0);
+                 return false; /* even a dormant alias would activate with our CB0 */
++            }
+         }
+     }
+     if ((!s->matching || (s->smr & BIT(31))) &&
+-        !(s->s2cr & (3u << 16)) && (s->s2cr & 0xffu)) return false;
++        !(s->s2cr & (3u << 16)) && (s->s2cr & 0xffu)) {
++        trace(p, "SMMU owner precheck E s2cr", s->smr, s->s2cr, 0);
++        return false;
++    }
++    trace(p, "SMMU owner precheck passed; disable CB", s->smr, s->s2cr, s->sctlr);
+     s->changed = true;
+     /* Every format/address write is checked while the bank is disabled and
+      * SID0 is FAULT-routed. A missing echo cannot become an enabled context. */
+     if (!checked_write32(p, SG_SMMU, SG_S2CR0, ~0u, SG_S2CR_FAULT) ||
+         !checked_write32(p, SG_SMMU, SG_CB, 1, 0))
+         return false;
++    trace(p, "SMMU CB disabled; program tables", read32(p, SG_SMMU, SG_S2CR0),
++        read32(p, SG_SMMU, SG_CB), 0);
+     /* 32-bit VA / 32-bit PA suffice for this owned window; 4K, outer WBWA. */
+     if (!checked_write32(p, SG_SMMU, SG_GR1_CBA2R0, ~0u, 1) ||
+         !checked_write32(p, SG_SMMU, SG_GR1_CBAR0, ~0u, BIT(16) | 0xf300u) ||
+         !checked_write32(p, SG_SMMU, SG_CB_TTBCR2, ~0u, (7u << 15) | BIT(4)) ||
+         !checked_write32(p, SG_SMMU, SG_CB_TTBCR, ~0u,
+             BIT(23) | (2u << 12) | BIT(10) | BIT(8) | BIT(6) | 32u)) return false;
++    trace(p, "SMMU table format written", read32(p, SG_SMMU, SG_GR1_CBAR0),
++        read32(p, SG_SMMU, SG_CB_TTBCR), read32(p, SG_SMMU, SG_CB_TTBCR2));
+     p->dma_exposed = true; /* page-table walk references are DMA too */
+     if (!checked_write64(p, SG_SMMU, SG_CB_TTBR0, p->memory.pa[0] | (1ull << 48)) ||
+         !checked_write64(p, SG_SMMU, SG_CB_TTBR1, 1ull << 48) ||
+         !checked_write32(p, SG_SMMU, SG_CB_MAIR0, ~0u, 0xff44u) ||
+         !checked_write32(p, SG_SMMU, SG_CB_MAIR0 + 4, ~0u, 0)) return false;
++    uint64_t early_ttbr = p->ops->read64(p->ops->ctx, SG_SMMU, SG_CB_TTBR0);
++    trace(p, "SMMU TTBR/MAIR written", (uint32_t)early_ttbr,
++        (uint32_t)(early_ttbr >> 32), read32(p, SG_SMMU, SG_CB_MAIR0));
+     write32(p, SG_SMMU, SG_CB_FSR, ~0u);
+     write32(p, SG_SMMU, 0x48, read32(p, SG_SMMU, 0x48));
+     write32(p, SG_SMMU, SG_CB_TLBIASID, 1);
+@@ -861,6 +886,8 @@
+         !checked_write32(p, SG_SMMU, SG_CB, ~0u, sctlr) ||
+         (s->matching && !checked_write32(p, SG_SMMU, SG_SMR0, ~0u, BIT(31))) ||
+         !checked_write32(p, SG_SMMU, SG_S2CR0, ~0u, 0)) return false;
++    trace(p, "SMMU enabled; reading back", read32(p, SG_SMMU, 0),
++        read32(p, SG_SMMU, SG_CB), read32(p, SG_SMMU, SG_S2CR0));
+     uint64_t ttbr = p->ops->read64(p->ops->ctx, SG_SMMU, SG_CB_TTBR0);
+     bool ok = ttbr == (p->memory.pa[0] | (1ull << 48)) &&
+         read32(p, SG_SMMU, SG_CB) == sctlr &&
+@@ -2618,6 +2645,9 @@
+     bool passed = false;
+     if (!sgpu_session_start(ops,mode,blob,length,boot)) {
+         sgpu_render_live.result.error = boot->error && boot->error != SG_STOCK_HELD ? boot->error : SG_BAD_MODE;
++        /* Preserve the bootstrap failure record so the worker's existing
++         * failure summary names the exact register/mask/want that failed. */
++        sgpu_render_live.result.failure = boot->failure;
+         goto done;
+     }
+     struct probe *p = &session_core.p;
