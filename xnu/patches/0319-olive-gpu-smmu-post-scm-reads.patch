@@ -1,0 +1,62 @@
+--- a/bsd/dev/santoni_gpu.c
++++ b/bsd/dev/santoni_gpu.c
+@@ -997,17 +997,10 @@
+     uint32_t vote_on = sgpu_io_read32(NULL, SG_VOTE, 0xcu);
+     printf("SANTONI GPU: SMMU temp clocks on ahb=%u bimc=%u vote=%08x\n",
+         ahb_on ? 1u : 0u, bimc_on ? 1u : 0u, vote_on);
+-    uint32_t id0 = sgpu_io_read32(NULL, SG_SMMU, 0x20);
+-    uint32_t id1 = sgpu_io_read32(NULL, SG_SMMU, 0x24);
+-    uint32_t id2 = sgpu_io_read32(NULL, SG_SMMU, 0x28);
+-    uint32_t ctrl_before = sgpu_io_read32(NULL, SG_SMMU, SGPU_SMMU_IMPL_DEF1_OFF);
+-    printf("SANTONI GPU: SMMU pre ID0/ID1/ID2 %08x %08x %08x ctrl=%08x\n",
+-        id0, id1, id2, ctrl_before);
+-    printf("SANTONI GPU: SMMU pre attach impl %08x %08x %08x %08x\n",
+-        sgpu_io_read32(NULL, SG_SMMU, 0x6000),
+-        sgpu_io_read32(NULL, SG_SMMU, 0x6060),
+-        sgpu_io_read32(NULL, SG_SMMU, 0x6800),
+-        sgpu_io_read32(NULL, SG_SMMU, 0x6900));
++    /* Do NOT touch the SMMU aperture before SCM restore. Linux's notifier
++     * enables the temporary clocks, calls scm_restore_sec_cfg(), and only
++     * then qsmmuv2_resume() reads IMPL_DEF1; an early SMMU read on olive
++     * raises a synchronous external abort. */
+ 
+     /* scm_restore_sec_cfg(sec_id=GPU(0x12), cb=0, &scm_ret):
+      * fnid 0x42000c02, arginfo=SCM_ARGS(2)=2, args[0]=0x12, args[1]=0. */
+@@ -1039,25 +1032,26 @@
+         break;
+     }
+     if (restored) {
+-        /* qsmmuv2_resume(): clear IMPL_DEF1 MICRO_MMU_CTRL.LOCAL_HALT_REQ. */
+-        uint32_t reg = sgpu_io_read32(NULL, SG_SMMU,
++        /* qsmmuv2_resume(): first SMMU access is the IMPL_DEF1 read after
++         * SCM restore; clear MICRO_MMU_CTRL.LOCAL_HALT_REQ and write it back. */
++        uint32_t ctrl_before = sgpu_io_read32(NULL, SG_SMMU,
+             SGPU_SMMU_IMPL_DEF1_OFF + SGPU_SMMU_IMPL_DEF1_MICRO_MMU_CTRL);
+         sgpu_io_write32(NULL, SG_SMMU,
+             SGPU_SMMU_IMPL_DEF1_OFF + SGPU_SMMU_IMPL_DEF1_MICRO_MMU_CTRL,
+-            reg & ~SGPU_SMMU_MICRO_MMU_LOCAL_HALT_REQ);
++            ctrl_before & ~SGPU_SMMU_MICRO_MMU_LOCAL_HALT_REQ);
+         uint32_t ctrl_after = sgpu_io_read32(NULL, SG_SMMU,
+             SGPU_SMMU_IMPL_DEF1_OFF + SGPU_SMMU_IMPL_DEF1_MICRO_MMU_CTRL);
+         printf("SANTONI GPU: SMMU resume IMPL_DEF1 %08x -> %08x\n",
+             ctrl_before, ctrl_after);
++        printf("SANTONI GPU: SMMU post GR0=%08x ID0=%08x ID2=%08x ctrl=%08x impl60=%08x\n",
++            sgpu_io_read32(NULL, SG_SMMU, 0x0),
++            sgpu_io_read32(NULL, SG_SMMU, 0x20),
++            sgpu_io_read32(NULL, SG_SMMU, 0x28),
++            sgpu_io_read32(NULL, SG_SMMU, 0x6000),
++            sgpu_io_read32(NULL, SG_SMMU, 0x6060));
+     } else {
+-        printf("SANTONI GPU: SCM restore failed; skipping SMMU resume (matches Linux notifier)\n");
+-    }
+-    printf("SANTONI GPU: SMMU post GR0=%08x ID0=%08x ID2=%08x ctrl=%08x impl60=%08x\n",
+-        sgpu_io_read32(NULL, SG_SMMU, 0x0),
+-        sgpu_io_read32(NULL, SG_SMMU, 0x20),
+-        sgpu_io_read32(NULL, SG_SMMU, 0x28),
+-        sgpu_io_read32(NULL, SG_SMMU, 0x6000),
+-        sgpu_io_read32(NULL, SG_SMMU, 0x6060));
++        printf("SANTONI GPU: SCM restore failed; skipping SMMU resume and all SMMU reads (matches Linux notifier)\n");
++    }
+     /* arm_smmu_disable_clocks order: bimc_gfx, APSS vote, ahb. */
+     uint32_t bimc_now = sgpu_io_read32(NULL, SG_CC, 0x34);
+     sgpu_io_write32(NULL, SG_CC, 0x34, bimc_now & ~1u);
