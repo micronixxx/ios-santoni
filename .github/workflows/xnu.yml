@@ -72,14 +72,19 @@ jobs:
           sudo xcode-select -s "$XC"
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           test "$(xcodebuild -version | head -1)" = "Xcode 16.0"
-          brew install llvm
-          LLVM_PREFIX=$(brew --prefix llvm)
           mkdir host-llvm-bin
           for TOOL in llvm-objdump llvm-nm llvm-mc; do
-            ln -s "$LLVM_PREFIX/bin/$TOOL" "host-llvm-bin/$TOOL"
+            if TOOLPATH=$(xcrun --find "$TOOL" 2>/dev/null); then
+              ln -s "$TOOLPATH" "host-llvm-bin/$TOOL"
+            else
+              echo "xcrun $TOOL unavailable; installing LLVM with Homebrew" >&2
+              brew install llvm
+              LLVM_PREFIX=$(brew --prefix llvm)
+              ln -s "$LLVM_PREFIX/bin/$TOOL" "host-llvm-bin/$TOOL"
+            fi
           done
           echo "$GITHUB_WORKSPACE/host-llvm-bin" >> "$GITHUB_PATH"
-          "$LLVM_PREFIX/bin/llvm-objdump" --version
+          "$GITHUB_WORKSPACE/host-llvm-bin/llvm-objdump" --version
 
       - name: Fetch the pinned Mesa host-test dependency
         run: |
