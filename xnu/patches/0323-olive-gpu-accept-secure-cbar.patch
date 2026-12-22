@@ -1,0 +1,48 @@
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -861,12 +861,16 @@
+         trace(p, "SMMU SCM cb format failed", read32(p, SG_SMMU, SG_CB), 0, 0);
+         return false;
+     }
++    uint32_t cbar_now = read32(p, SG_SMMU, SG_GR1_CBAR0);
++    uint32_t cba2r_now = read32(p, SG_SMMU, SG_GR1_CBA2R0);
+     trace(p, "SMMU CB disabled; SCM format set", read32(p, SG_SMMU, SG_CB),
+-        read32(p, SG_SMMU, SG_GR1_CBAR0), read32(p, SG_SMMU, SG_GR1_CBA2R0));
+-    if (read32(p, SG_SMMU, SG_GR1_CBAR0) != (BIT(16) | 0xf300u) ||
+-        read32(p, SG_SMMU, SG_GR1_CBA2R0) != 1u) {
+-        trace(p, "SMMU SCM format CBAR/CBA2R mismatch", read32(p, SG_SMMU, SG_GR1_CBAR0),
+-            read32(p, SG_SMMU, SG_GR1_CBA2R0), 0);
++        cbar_now, cba2r_now);
++    /* SCM changes only the AArch64 width (CBA2R=1). The bootloader's CBAR
++     * encoding (0x1b003 on olive: S1_TRANS_S2_BYPASS, WB memattr, VMID 3)
++     * stays in the secure-owned GR1 page; Linux's static-CB path cannot and
++     * does not rewrite it, so require only the S1->S2-bypass type here. */
++    if ((cbar_now & (3u << 16)) != BIT(16) || cba2r_now != 1u) {
++        trace(p, "SMMU SCM format CBAR/CBA2R mismatch", cbar_now, cba2r_now, 0);
+         return false;
+     }
+     /* Context-bank programming from Linux arm_smmu_write_context_bank() and
+@@ -881,8 +885,12 @@
+     if (!checked_write64(p, SG_SMMU, SG_CB_TTBR0, p->memory.pa[0] | (1ull << 48)) ||
+         !checked_write64(p, SG_SMMU, SG_CB_TTBR1, 1ull << 48) ||
+         !checked_write32(p, SG_SMMU, SG_CB_MAIR0, ~0u, 0xff44u) ||
+-        !checked_write32(p, SG_SMMU, SG_CB_MAIR0 + 4, ~0u, 0) ||
+-        !checked_write32(p, SG_SMMU, SG_CB_ACTLR, ~0u, 0x70000000u)) return false;
++        !checked_write32(p, SG_SMMU, SG_CB_MAIR0 + 4, ~0u, 0)) return false;
++    /* qsmmuv2_init_cb() writes ACTLR without an echo test; the inherited
++     * read-only low bits (0x3 on olive) must not turn a valid write into a
++     * false failure. Keep the write visible in the trace instead. */
++    write32(p, SG_SMMU, SG_CB_ACTLR, 0x70000000u);
++    trace(p, "SMMU ACTLR written", read32(p, SG_SMMU, SG_CB_ACTLR), 0, 0);
+     uint64_t early_ttbr = p->ops->read64(p->ops->ctx, SG_SMMU, SG_CB_TTBR0);
+     trace(p, "SMMU TTBR/MAIR written", (uint32_t)early_ttbr,
+         (uint32_t)(early_ttbr >> 32), read32(p, SG_SMMU, SG_CB_MAIR0));
+@@ -902,7 +910,7 @@
+         read32(p, SG_SMMU, SG_CB) == sctlr &&
+         read32(p, SG_SMMU, SG_CB_TTBCR) == (BIT(23) | (2u << 12) | BIT(10) | BIT(8) | BIT(6) | 32u) &&
+         read32(p, SG_SMMU, SG_GR1_CBA2R0) == 1 &&
+-        read32(p, SG_SMMU, SG_GR1_CBAR0) == (BIT(16) | 0xf300u);
++        (read32(p, SG_SMMU, SG_GR1_CBAR0) & (3u << 16)) == BIT(16);
+     trace(p, "owned CB0 TTBR/control/map", (uint32_t)ttbr,
+         read32(p, SG_SMMU, SG_CB), read32(p, SG_SMMU, SG_SMR0));
+     return ok;
