@@ -1,0 +1,158 @@
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -785,6 +785,43 @@
+     bool matching, changed;
+ };
+ 
++#define SG_SMMU_IMPL_DEF1 0x6000u
++/* qsmmuv2_iova_to_phys_hard(): halt the SMMU, ask an owned CB to translate a
++ * VA through its page table, then resume. This validates the walk/TCR/PTE
++ * format before any GPU master is released to fetch from this table. */
++static bool __attribute__((noinline)) sgpu_smmu_atos(struct probe *p, uint32_t va, uint64_t want_pa)
++{
++    uint32_t impl = read32(p, SG_SMMU, SG_SMMU_IMPL_DEF1);
++    write32(p, SG_SMMU, SG_SMMU_IMPL_DEF1, impl | BIT(2));
++    if (!poll(p, SG_SMMU, SG_SMMU_IMPL_DEF1, BIT(3), BIT(3), 30000)) {
++        trace(p, "SMMU ATOS halt timeout", impl,
++            read32(p, SG_SMMU, SG_SMMU_IMPL_DEF1), va);
++        return false;
++    }
++    write32(p, SG_SMMU, SG_CB_RESUME, 1u); /* RESUME_TERMINATE */
++    uint32_t fsr = read32(p, SG_SMMU, SG_CB_FSR);
++    write32(p, SG_SMMU, SG_CB_FSR, fsr);
++    uint32_t sctlr = read32(p, SG_SMMU, SG_CB);
++    write32(p, SG_SMMU, SG_CB, sctlr & ~BIT(7)); /* no stall during ATOS */
++    p->ops->write64(p->ops->ctx, SG_SMMU, SG_CB_ATS1PR, va & ~0xfffu);
++    bool done = poll(p, SG_SMMU, SG_CB_ATSR, 1u, 0u, 50000);
++    uint64_t par = p->ops->read64(p->ops->ctx, SG_SMMU, SG_CB_PAR);
++    uint32_t fsr2 = read32(p, SG_SMMU, SG_CB_FSR);
++    uint64_t far = p->ops->read64(p->ops->ctx, SG_SMMU, SG_CB_FAR);
++    trace(p, "SMMU ATOS VA/PARlo/PARhi", va, (uint32_t)par, (uint32_t)(par >> 32));
++    trace(p, "SMMU ATOS FSR/FARlo/FARhi", fsr2, (uint32_t)far, (uint32_t)(far >> 32));
++    trace(p, "SMMU ATOS done/wantlo/wanthi", done ? 1u : 0u,
++        (uint32_t)want_pa, (uint32_t)(want_pa >> 32));
++    write32(p, SG_SMMU, SG_CB, sctlr); /* restore stall policy */
++    uint32_t ctrl = read32(p, SG_SMMU, SG_SMMU_IMPL_DEF1);
++    write32(p, SG_SMMU, SG_SMMU_IMPL_DEF1, ctrl & ~BIT(2));
++    bool ok = done && !(par & 1ull) &&
++        (par & 0x0000fffffffff000ull) == (want_pa & 0x0000fffffffff000ull) &&
++        !(fsr2 & SG_SMMU_FSR_FAULT);
++    if (!ok) trace(p, "SMMU ATOS failed", (uint32_t)par, fsr2, va);
++    return ok;
++}
++
+ static bool __attribute__((noinline)) sgpu_smmu_start(struct probe *p, struct smmu_saved *s)
+ {
+     uint32_t id0 = read32(p, SG_SMMU, 0x20), id1 = read32(p, SG_SMMU, 0x24);
+@@ -817,6 +854,10 @@
+     trace(p, "SMMU inherited TTBR1lo/1hi", (uint32_t)s->ttbr1,
+         (uint32_t)(s->ttbr1 >> 32), 0);
+     trace(p, "SMMU inherited ACTLR", s->actlr, 0, 0);
++    trace(p, "SMMU handoff SMR1/SMR2/SMR3", read32(p, SG_SMMU, SG_SMR0 + 4),
++        read32(p, SG_SMMU, SG_SMR0 + 8), read32(p, SG_SMMU, SG_SMR0 + 12));
++    trace(p, "SMMU handoff S2CR1/2/3", read32(p, SG_SMMU, SG_S2CR0 + 4),
++        read32(p, SG_SMMU, SG_S2CR0 + 8), read32(p, SG_SMMU, SG_S2CR0 + 12));
+     /* MSM8937's GPU SMMU is probed with qcom,skip-init and qcom,enable-static-cb.
+      * In that mode Linux arm_smmu_skip_write() suppresses every HLOS store
+      * below CB_BASE (0x8000): CR0, SMRn, S2CRn and GR1 CBAR/CBA2R belong to the
+@@ -873,18 +914,19 @@
+         trace(p, "SMMU SCM format CBAR/CBA2R mismatch", cbar_now, cba2r_now, 0);
+         return false;
+     }
+-    /* Context-bank programming from Linux arm_smmu_write_context_bank() and
+-     * qsmmuv2_init_cb(): AArch64 stage-1 S1_TRANS_S2_BYPASS, 4K tables,
+-     * 32-bit VA window, outer WBWA, CB0 ACTLR = NSH|ISH|OSH. */
++    /* Match io-pgtable-arm arm_64_lpae_alloc_pgtable_s1() exactly for the
++     * DT's qcom,use-3-lvl-tables GPU SMMU: IAS=min(va_size,39)=39 -> T0SZ=25,
++     * non-coherent walk IRGN0/ORGN0=NC, outer-shareable, 4K TG0, EPD1, OAS=32.
++     * MAIR attrs are Linux's NC/WBRWA/DEVICE/UPSTREAM layout (PTE AttrIndx=1). */
+     if (!checked_write32(p, SG_SMMU, SG_CB_TTBCR2, ~0u, (7u << 15) | BIT(4)) ||
+         !checked_write32(p, SG_SMMU, SG_CB_TTBCR, ~0u,
+-            BIT(23) | (2u << 12) | BIT(10) | BIT(8) | BIT(6) | 32u)) return false;
++            BIT(23) | (2u << 12) | (64u - 39u))) return false;
+     trace(p, "SMMU table format written", read32(p, SG_SMMU, SG_CB_TTBCR2),
+         read32(p, SG_SMMU, SG_CB_TTBCR), 0);
+     p->dma_exposed = true; /* page-table walk references are DMA too */
+     if (!checked_write64(p, SG_SMMU, SG_CB_TTBR0, p->memory.pa[0] | (1ull << 48)) ||
+         !checked_write64(p, SG_SMMU, SG_CB_TTBR1, 1ull << 48) ||
+-        !checked_write32(p, SG_SMMU, SG_CB_MAIR0, ~0u, 0xff44u) ||
++        !checked_write32(p, SG_SMMU, SG_CB_MAIR0, ~0u, 0xf404ff44u) ||
+         !checked_write32(p, SG_SMMU, SG_CB_MAIR0 + 4, ~0u, 0)) return false;
+     /* qsmmuv2_init_cb() writes ACTLR without an echo test; the inherited
+      * read-only low bits (0x3 on olive) must not turn a valid write into a
+@@ -900,20 +942,27 @@
+     if (!poll(p, SG_SMMU, SG_CB_TLBSTATUS, 1, 0, 10000)) {
+         p->report->error = SG_TLB_TIMEOUT; return false;
+     }
+-    /* Faults terminate, not stall, and are polled: CFIE/CFCFG remain OFF. */
+-    uint32_t sctlr = BIT(12) | BIT(8) | BIT(5) | BIT(2) | BIT(1) | BIT(0);
++    /* Linux SCTLR keeps SHCFG_NSH (non-coherent bypass), S1_ASIDPNE, CFRE,
++     * AFE, TRE and M; CFCFG/CFIE stay OFF so a fault aborts instead of
++     * waiting forever for an unhandled context IRQ. */
++    uint32_t sctlr = (3u << 22) | BIT(12) | BIT(5) | BIT(2) | BIT(1) | BIT(0);
+     if (!checked_write32(p, SG_SMMU, SG_CB, ~0u, sctlr)) return false;
+     trace(p, "SMMU CB enabled; reading back", read32(p, SG_SMMU, SG_CB),
+         read32(p, SG_SMMU, SG_GR1_CBAR0), read32(p, SG_SMMU, SG_GR1_CBA2R0));
+     uint64_t ttbr = p->ops->read64(p->ops->ctx, SG_SMMU, SG_CB_TTBR0);
+     bool ok = ttbr == (p->memory.pa[0] | (1ull << 48)) &&
+         read32(p, SG_SMMU, SG_CB) == sctlr &&
+-        read32(p, SG_SMMU, SG_CB_TTBCR) == (BIT(23) | (2u << 12) | BIT(10) | BIT(8) | BIT(6) | 32u) &&
++        read32(p, SG_SMMU, SG_CB_TTBCR) == (BIT(23) | (2u << 12) | (64u - 39u)) &&
+         read32(p, SG_SMMU, SG_GR1_CBA2R0) == 1 &&
+         (read32(p, SG_SMMU, SG_GR1_CBAR0) & (3u << 16)) == BIT(16);
+     trace(p, "owned CB0 TTBR/control/map", (uint32_t)ttbr,
+         read32(p, SG_SMMU, SG_CB), read32(p, SG_SMMU, SG_SMR0));
+-    return ok;
++    if (!ok) return false;
++    /* Validate the hardware page-table walk before releasing the GPU CP. */
++    if (!sgpu_smmu_atos(p, SGPU_RING_VA, p->memory.pa[3]) ||
++        !sgpu_smmu_atos(p, SGPU_MARKER_VA, p->memory.pa[4])) return false;
++    trace(p, "SMMU ATOS ring+marker verified", SGPU_RING_VA, SGPU_MARKER_VA, 0);
++    return true;
+ }
+ 
+ static bool __attribute__((noinline)) sgpu_smmu_restore(struct probe *p, struct smmu_saved *s)
+@@ -1059,8 +1108,11 @@
+             return false;
+         }
+     } else write32(p, SG_GPU, SG_RB_WPTR, words);
++    trace(p, "consume submitted wptr", words, 0, 0);
+     if (!poll(p, SG_GPU, SG_RB_RPTR, ~0u, words, POLL_US) ||
+         !poll(p, SG_GPU, SG_STATUS, SG_BUSY_MASK, 0, POLL_US)) {
++        trace(p, "consume poll failed wptr/rptr/status", words,
++            read32(p, SG_GPU, SG_RB_RPTR), read32(p, SG_GPU, SG_STATUS));
+         if (!p->report->error) p->report->error = SG_COMMAND_TIMEOUT;
+         return false;
+     }
+@@ -1085,7 +1137,9 @@
+     write32(p, SG_GPU, SG_PFP_BASE + 4, 0);
+     p->dma_exposed = true; /* ME may fetch immediately; never free after this */
+     p->commands_started = true;
++    trace(p, "marker_test bases programmed", SGPU_RING_VA, SGPU_MARKER_VA, SGPU_PM4_VA);
+     if (!checked_write32(p, SG_GPU, SG_ME_CNTL, SG_CP_STOP_MASK, 0)) return false;
++    trace(p, "marker_test CP released", read32(p, SG_GPU, SG_ME_CNTL), 0, 0);
+     if (!consume(p, 9)) return false;
+     *wptr = 9;
+     trace(p, "ME_INIT consumed; firmware versions", fw->pm4_version, fw->pfp_version, 9);
+@@ -1510,7 +1564,7 @@
+     }
+     sgpu_a505_init(p, fw.pfp_version);
+     report->stage = SG_COMMANDS;
+-    trace(p, "before ME_INIT/owned marker commands", SGPU_RING_VA, SGPU_MARKER_VA, 0);
++    trace(p, "ME_INIT/owned marker commands start", SGPU_RING_VA, SGPU_MARKER_VA, 0);
+     uint32_t wptr = 0;
+     if (!marker_test(p, &fw, &wptr)) {
+         if (!report->error) report->error = SG_COMMAND_TIMEOUT;
+--- a/bsd/dev/santoni_gpu_core.h
++++ b/bsd/dev/santoni_gpu_core.h
+@@ -286,6 +286,10 @@
+ #define SG_CB_MAIR0 (SG_CB + 0x38u)
+ #define SG_CB_FSR (SG_CB + 0x58u)
+ #define SG_CB_FAR (SG_CB + 0x60u)
++#define SG_CB_RESUME (SG_CB + 0x08u)
++#define SG_CB_PAR (SG_CB + 0x50u)
++#define SG_CB_ATS1PR (SG_CB + 0x800u)
++#define SG_CB_ATSR (SG_CB + 0x8f0u)
+ #define SG_CB_TLBIASID (SG_CB + 0x610u)
+ #define SG_CB_TLBSYNC (SG_CB + 0x7f0u)
+ #define SG_CB_TLBSTATUS (SG_CB + 0x7f4u)
