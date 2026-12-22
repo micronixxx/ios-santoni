@@ -1,0 +1,174 @@
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -1187,9 +1187,14 @@
+ #define REG(r,v) do { EMIT(packet4((r),1)); EMIT(v); } while (0)
+     EMIT(packet4(0xe91,5)); EMIT(0); EMIT(0); EMIT(0); EMIT(0); EMIT(0x12);
+     EMIT(sgpu_packet7(0x26,0));
++    /* Mesa fd5_emit_sysmem_prep: invalidate colour CCU, then configure the
++     * 1-SP A505 bypass CCU split before any 2D/3D colour write. */
++    EMIT(sgpu_packet7(0x46,1)); EMIT(0x19); /* PC_CCU_INVALIDATE_COLOR */
+     REG(0xe141,8); REG(0x2100,0x86000000); REG(0x2180,0x86000000);
+     REG(0x2184,9); REG(0xe140,1u << 17);
+     REG(0xcc6,2); /* same highest-bank bit 14 as the Santoni startup */
++    REG(0xcc7,0x04000000); /* RB_CCU_CNTL bypass: COLOR_OFFSET(32 * 1 SP) */
++    REG(0xe3b0,0); REG(0xe4f0,0); /* PC/VFD_POWER_CNTL: one SP core */
+     REG(0xec2,0xc); REG(0xf02,0x2c4); REG(0xe06,2); REG(0xe000,0x181);
+     EMIT(sgpu_packet7(0x6c,1)); EMIT(5); /* SET_RENDER_MODE BLIT2D */
+     const uint32_t info = 0x30u; /* A5xx RB5_R8G8B8A8_UNORM, linear RGBA */
+@@ -1282,6 +1287,8 @@
+         read32(p, SG_GPU, 0x8010), read32(p, SG_GPU, 0x8100));
+     trace(p, "GPU 2D reg RB cntl/render/mode", read32(p, SG_GPU, 0x38500),
+         read32(p, SG_GPU, 0x38504), read32(p, SG_GPU, 0x3318));
++    trace(p, "GPU 2D reg RB CCU/PC pwr/VFD pwr", read32(p, SG_GPU, 0x331c),
++        read32(p, SG_GPU, 0x38ec0), read32(p, SG_GPU, 0x393c0));
+     trace(p, "GPU 2D reg SP/TPL1/HLSQ mode", read32(p, SG_GPU, 0x3b08),
+         read32(p, SG_GPU, 0x3c08), read32(p, SG_GPU, 0x3818));
+     trace(p, "GPU 2D reg GRAS CL/protect cntl/status", read32(p, SG_GPU, 0x38000),
+@@ -1423,18 +1430,18 @@
+         !r->stock.held || r->error!=SG_STOCK_HELD || r->failure.kind ||
+         !p->gpu_live || !p->gpu_owned || !p->gpu_resumed || !p->smmu_live ||
+         !p->dma_exposed || p->restoring || !p->commands_started ||
+-        !wptr || *wptr!=156 || !g || g->memory!=&p->memory || !g->sealed || g->failed ||
++        !wptr || *wptr!=164 || !g || g->memory!=&p->memory || !g->sealed || g->failed ||
+         g->busy || g->submitted || !sgpu_memory_validate(&p->memory)) {
+-        sgpu_failure(p,SG_FAIL_GUARD,SG_GPU,SG_RB_WPTR,~0u,156,0,0,0,0,0);
++        sgpu_failure(p,SG_FAIL_GUARD,SG_GPU,SG_RB_WPTR,~0u,164,0,0,0,0,0);
+         if (!r->error || r->error==SG_STOCK_HELD) r->error=SG_BAD_MODE;
+         return false;
+     }
+     r->g3.started=true; r->stage=SG_G3_SUBMIT; r->error=SG_OK;
+-    trace(p,"before G3 owned IB proof; two submissions; NO PAS; state held",156,2,SG_G3_FIRST_SLOT);
++    trace(p,"before G3 owned IB proof; two submissions; NO PAS; state held",164,2,SG_G3_FIRST_SLOT);
+     if (!sgpu_stock_check32(p,SG_GPU,SG_TRUST,0) ||
+         !poll(p,SG_GPU,SG_STATUS,SG_BUSY_MASK,0,10000) ||
+-        !sgpu_stock_check32(p,SG_GPU,SG_RB_RPTR,156) ||
+-        !sgpu_stock_check32(p,SG_GPU,SG_RB_WPTR,156) ||
++        !sgpu_stock_check32(p,SG_GPU,SG_RB_RPTR,164) ||
++        !sgpu_stock_check32(p,SG_GPU,SG_RB_WPTR,164) ||
+         !sgpu_stock_check32(p,SG_GPU,SG_ME_CNTL,0) ||
+         !sgpu_stock_check32(p,SG_GPU,SG_INT_MASK,0) ||
+         !sgpu_stock_check32(p,SG_GPU,SG_RB_BASE,SGPU_RING_VA) ||
+@@ -1761,7 +1768,7 @@
+ {
+     if (!q || q->initialized) return false;
+     *q = (struct sgpu_session_queue){.initialized=true,
+-        .status={.state=SG_SESSION_READY,.last_sequence=2,.wptr=178}};
++        .status={.state=SG_SESSION_READY,.last_sequence=2,.wptr=186}};
+     return true;
+ }
+ 
+@@ -1998,7 +2005,7 @@
+     if (!p->gpu_live || !p->gpu_owned || !p->gpu_resumed || !p->smmu_live ||
+         !p->dma_exposed || p->restoring || !p->commands_started || !g->sealed ||
+         g->failed || g->busy || g->memory!=&p->memory || g->submitted!=g->completed ||
+-        g->completed<2 || g->completed>34 || w!=156+SG_G3_BATCH_WORDS*g->completed ||
++        g->completed<2 || g->completed>34 || w!=164+SG_G3_BATCH_WORDS*g->completed ||
+         !sgpu_memory_validate(&p->memory)) return session_fail(SG_BAD_MEMORY,SG_SESSION_READINESS);
+     for (unsigned i=0;i<3;i++) if (!sgpu_g3_mapping(g,&g->bo[i]) || g->bo[i].owner!=1 ||
+         g->bo[i].pages!=1 || g->bo[i].role!=(i==0?SG_G3_IB:i==1?SG_G3_DATA:SG_G3_FENCE))
+@@ -2039,7 +2046,7 @@
+         r->markers!=16 || r->pixels!=256 || r->g3.submitted!=2 || r->g3.completed!=2 ||
+         r->g3.writes!=8 || r->error!=SG_STOCK_HELD || r->failure.kind || r->rollback_failure.kind ||
+         !r->stock.held || !r->memory_retained || r->restored || r->gpu_quiescent ||
+-        r->smmu_restored || r->power_pending!=13 || session_core.wptr!=178) {
++        r->smmu_restored || r->power_pending!=13 || session_core.wptr!=186) {
+         session_core.result=(struct sgpu_session_result){.state=SG_REQUEST_FAILED,
+             .error=r->error && r->error!=SG_STOCK_HELD ? r->error : SG_BAD_MODE,
+             .phase=SG_SESSION_BOOT,.failure=r->failure};
+@@ -2637,11 +2644,11 @@
+     struct sgpu_render_arena *a = &sgpu_render_live.arena;
+     struct sgpu_render_live_result *r = &sgpu_render_live.result;
+     r->phase = SG_LIVE_TABLES;
+-    if (!sgpu_render_live_tables(false) || !sgpu_render_live_state(178,0,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF))
++    if (!sgpu_render_live_tables(false) || !sgpu_render_live_state(186,0,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF))
+         return sgpu_render_live_fail(SG_BAD_MEMORY);
+     trace(p, "RENDER owned link; legacy TTBR/control mappings retained", SGPU_RENDER_VA, a->memory.pages, 0);
+     /* Recheck after every diagnostic callback, before taking the CP/CB offline. */
+-    if (!sgpu_render_live_tables(false) || !sgpu_render_live_state(178,0,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF))
++    if (!sgpu_render_live_tables(false) || !sgpu_render_live_state(186,0,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF))
+         return sgpu_render_live_fail(SG_BAD_MEMORY);
+     r->phase = SG_LIVE_HALT;
+     a->exposed = r->exposed = true; /* conservative retention before any handoff write */
+@@ -2649,7 +2656,7 @@
+         !poll(p, SG_GPU, SG_STATUS, SG_IDLE_MASK, 0, 10000) ||
+         !sgpu_stock_check32(p, SG_SMMU, SG_S2CR0, SG_S2CR0_HANDOFF) ||
+         !checked_write32(p, SG_SMMU, SG_CB, ~0u, SG_CB_SCTLR_FAULT) ||
+-        !sgpu_render_live_state(178,3,SG_CB_SCTLR_FAULT,SG_S2CR0_HANDOFF)) return sgpu_render_live_fail(SG_BAD_SMMU);
++        !sgpu_render_live_state(186,3,SG_CB_SCTLR_FAULT,SG_S2CR0_HANDOFF)) return sgpu_render_live_fail(SG_BAD_SMMU);
+     r->phase = SG_LIVE_LINK;
+     if (!sgpu_render_live_tables(false)) return sgpu_render_live_fail(SG_BAD_MEMORY);
+     p->ops->clean(p->ops->ctx, a->memory.tables, SGPU_RENDER_TABLE_PAGES * SGPU_PAGE);
+@@ -2671,13 +2678,13 @@
+         !checked_write32(p, SG_SMMU, SG_CB_TLBSYNC, 0, 0) ||
+         !poll(p, SG_SMMU, SG_CB_TLBSTATUS, 1, 0, 10000)) return sgpu_render_live_fail(SG_TLB_TIMEOUT);
+     r->phase = SG_LIVE_ENABLE;
+-    if (!sgpu_render_live_tables(true) || !sgpu_render_live_state(178,3,SG_CB_SCTLR_FAULT,SG_S2CR0_HANDOFF) ||
++    if (!sgpu_render_live_tables(true) || !sgpu_render_live_state(186,3,SG_CB_SCTLR_FAULT,SG_S2CR0_HANDOFF) ||
+         !checked_write32(p, SG_SMMU, SG_CB, ~0u, SG_CB_SCTLR_ON) ||
+-        !sgpu_render_live_state(178,3,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF) ||
++        !sgpu_render_live_state(186,3,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF) ||
+         !sgpu_stock_check32(p, SG_SMMU, SG_S2CR0, SG_S2CR0_HANDOFF) ||
+-        !sgpu_render_live_state(178,3,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF) ||
++        !sgpu_render_live_state(186,3,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF) ||
+         !checked_write32(p, SG_GPU, SG_ME_CNTL, SG_CP_LIVE_READBACK_MASK, 0) ||
+-        !sgpu_render_live_state(178,0,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF)) return sgpu_render_live_fail(SG_BAD_SMMU);
++        !sgpu_render_live_state(186,0,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF)) return sgpu_render_live_fail(SG_BAD_SMMU);
+     return true;
+ }
+ 
+@@ -2730,7 +2737,7 @@
+         return sgpu_render_live_fail(SG_BAD_MEMORY);
+     uint32_t words = sgpu_render_begin(a,1,&sgpu_render_live.source,&sgpu_render_live.destination,
+         sgpu_render_live.commands,SGPU_RENDER_WORDS);
+-    if (words != 81 || r->wptr > SGPU_PAGE/4 - 1 - words || !sgpu_render_live_tables(true) ||
++    if (words != 89 || r->wptr > SGPU_PAGE/4 - 1 - words || !sgpu_render_live_tables(true) ||
+         !sgpu_render_live_state(r->wptr,0,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF)) return sgpu_render_live_fail(SG_BAD_MEMORY);
+     uint32_t *ring = (uint32_t *)(void *)(p->memory.va + 3 * SGPU_PAGE);
+     for (unsigned i = 0; i < words; i++) ring[r->wptr+i] = sgpu_render_live.commands[i];
+@@ -2789,7 +2796,7 @@
+         SGPU_RENDER_HEIGHT,SGPU_RENDER_STRIDE,SG_RENDER_BGRA8};
+     sgpu_render_live.destination = sgpu_render_live.source;
+     sgpu_render_live.destination.handle = destination;
+-    sgpu_render_live.result.wptr = 178;
++    sgpu_render_live.result.wptr = 186;
+     if (!sgpu_render_live_link() || !sgpu_render_live_job(1) || !sgpu_render_live_job(2)) goto done;
+     sgpu_render_live.result.phase = SG_LIVE_DONE;
+     sgpu_render_live.result.passed = passed = true;
+@@ -3090,7 +3097,7 @@
+     sgpu_ui.phase=SG_LIVE_SUBMIT;
+     uint32_t *cmd=sgpu_render_live.commands;
+     uint32_t words=sgpu_blit_commands(cmd,SGPU_RENDER_WORDS,SGPU_MARKER_VA+768);
+-    if (words!=81 || !sgpu_ui_tables(true) ||
++    if (words!=89 || !sgpu_ui_tables(true) ||
+         !sgpu_ui_state(sgpu_render_live.result.wptr,0,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF))
+         return sgpu_ui_fail(SG_BAD_MEMORY);
+     /* Exact proven full-buffer template: bases, pitch/extents and fence only.
+--- a/bsd/dev/santoni_gpu.c
++++ b/bsd/dev/santoni_gpu.c
+@@ -1357,7 +1357,7 @@
+             struct sgpu_user_packet result={.version=SGPU_USER_VERSION,.bytes=sizeof(result),.id=verified+1};
+             if (sgpu_user_ioctl(makedev(sgpu_user_major,0),SGPU_USER_POLL,(caddr_t)(void *)&result,0,NULL) ||
+                 result.rc || result.result_state!=SG_REQUEST_COMPLETE || result.result_seq!=verified+3 ||
+-                result.result_wptr!=178+11*(verified+1) || result.result_writes!=4 ||
++                result.result_wptr!=186+11*(verified+1) || result.result_writes!=4 ||
+                 result.result_error || !result.publish_attempted ||
+                 !sgpu_user_preflight_time(start,&last)) goto done;
+             verified++;
+@@ -1366,7 +1366,7 @@
+             passed=state.state==SG_SESSION_CLOSED && state.reason==SG_SESSION_QUOTA && sent==32 && verified==32 &&
+                 state.admitted==32 && state.committed==32 && state.submitted==32 && state.completed==32 &&
+                 !state.active && !state.outstanding && state.writes==128 && state.last_seq==34 &&
+-                state.wptr==530 && state.idle>=2;
++                state.wptr==538 && state.idle>=2;
+             break;
+         }
+         bool second_wave=sent>=16 && (verified<16 || state.idle<=wave_idle);
+@@ -1517,7 +1517,7 @@
+     lck_mtx_unlock(&sgpu_session_lock);
+     bool passed=state.state==SG_SESSION_CLOSED && state.reason==SG_SESSION_QUOTA &&
+         state.admitted==32 && state.committed==32 && state.submitted==32 && state.completed==32 &&
+-        state.writes==128 && state.last_sequence==34 && state.wptr==530 && !state.error &&
++        state.writes==128 && state.last_sequence==34 && state.wptr==538 && !state.error &&
+         !state.cancelled && !state.failed && !state.active && !state.outstanding && idle>=2;
+     sgpu_failure_summary("SESSION FIRST_FAIL",&state.failure);
+     if (state.error)
