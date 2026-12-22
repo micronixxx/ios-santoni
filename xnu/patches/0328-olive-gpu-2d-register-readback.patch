@@ -1,0 +1,36 @@
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -1266,6 +1266,33 @@
+     uint32_t dest_word = *(volatile uint32_t *)(void *)dest;
+     uint32_t source_word = *(volatile uint32_t *)(void *)source;
+     trace(p, "GPU 2D fence/src0/dst0", fence_value, source_word, dest_word);
++    /* Read back the 2D pipeline state through AHB to distinguish dropped CP
++     * type-4 writes (protect/halt) from a valid setup whose blit no-ops. */
++    trace(p, "GPU 2D reg RB/GRAS blit/UNK", read32(p, SG_GPU, 0x8400),
++        read32(p, SG_GPU, 0x8600), read32(p, SG_GPU, 0x8610));
++    trace(p, "GPU 2D reg src info/lo/hi", read32(p, SG_GPU, 0x841c),
++        read32(p, SG_GPU, 0x8420), read32(p, SG_GPU, 0x8424));
++    trace(p, "GPU 2D reg src size/GRAS src", read32(p, SG_GPU, 0x8428),
++        read32(p, SG_GPU, 0x8604), 0);
++    trace(p, "GPU 2D reg dst info/lo/size", read32(p, SG_GPU, 0x8440),
++        read32(p, SG_GPU, 0x8444), read32(p, SG_GPU, 0x844c));
++    trace(p, "GPU 2D reg GRAS dst/TPL1 info/size", read32(p, SG_GPU, 0x8608),
++        read32(p, SG_GPU, 0x8000), read32(p, SG_GPU, 0x8004));
++    trace(p, "GPU 2D reg TPL1 base/pitch/SP out", read32(p, SG_GPU, 0x8008),
++        read32(p, SG_GPU, 0x8010), read32(p, SG_GPU, 0x8100));
++    trace(p, "GPU 2D reg RB cntl/render/mode", read32(p, SG_GPU, 0x38500),
++        read32(p, SG_GPU, 0x38504), read32(p, SG_GPU, 0x3318));
++    trace(p, "GPU 2D reg SP/TPL1/HLSQ mode", read32(p, SG_GPU, 0x3b08),
++        read32(p, SG_GPU, 0x3c08), read32(p, SG_GPU, 0x3818));
++    trace(p, "GPU 2D reg GRAS CL/protect cntl/status", read32(p, SG_GPU, 0x38000),
++        read32(p, SG_GPU, 0x2280), read32(p, SG_GPU, 0x2c70));
++    trace(p, "GPU 2D reg RBBM/WPTR/RPTR", read32(p, SG_GPU, SG_STATUS),
++        read32(p, SG_GPU, SG_RB_WPTR), read32(p, SG_GPU, SG_RB_RPTR));
++    wait_us(p, 2000);
++    p->ops->invalidate(p->ops->ctx, dest, SGPU_PAGE);
++    trace(p, "GPU 2D delayed dst0/fence/status",
++        *(volatile uint32_t *)(void *)dest, fence_value,
++        read32(p, SG_GPU, SG_STATUS));
+     if (fence_value != 0xa5052d01u) {
+         trace(p, "GPU 2D fence readback mismatch", fence_value, 0xa5052d01u, 0);
+         return false;
