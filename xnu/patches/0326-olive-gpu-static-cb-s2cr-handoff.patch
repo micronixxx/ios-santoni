@@ -1,0 +1,240 @@
+--- a/bsd/dev/santoni_gpu_core.c
++++ b/bsd/dev/santoni_gpu_core.c
+@@ -753,7 +753,7 @@
+         !sgpu_stock_check32(p, SG_GPU, SG_RB_BASE, SGPU_RING_VA) ||
+         !sgpu_stock_check32(p, SG_GPU, SG_RB_BASE_HI, 0) ||
+         !sgpu_stock_check32(p, SG_SMMU, SG_CB, SG_CB_SCTLR_ON) ||
+-        !sgpu_stock_check32(p, SG_SMMU, SG_S2CR0, 0) ||
++        !sgpu_stock_check32(p, SG_SMMU, SG_S2CR0, SG_S2CR0_HANDOFF) ||
+         !sgpu_stock_check32(p, SG_SMMU, SG_GR1_CBA2R0, 1) ||
+         !sgpu_stock_check32(p, SG_SMMU, SG_CB_TTBR0, (uint32_t)p->memory.pa[0]) ||
+         !sgpu_stock_check32(p, SG_SMMU, SG_CB_TTBR0 + 4, 0x10000u)) {
+@@ -1308,7 +1308,7 @@
+         r->error = SG_BUSY; return false;
+     }
+     if (!sgpu_stock_check32(p, SG_SMMU, SG_CB, SG_CB_SCTLR_ON) ||
+-        !sgpu_stock_check32(p, SG_SMMU, SG_S2CR0, 0) ||
++        !sgpu_stock_check32(p, SG_SMMU, SG_S2CR0, SG_S2CR0_HANDOFF) ||
+         !sgpu_stock_check32(p, SG_SMMU, SG_GR1_CBA2R0, 1) ||
+         !sgpu_stock_check_cbar(p) ||
+         !sgpu_stock_check32(p, SG_SMMU, SG_CB_TTBCR, SG_CB_TTBCR_VAL) ||
+@@ -1394,7 +1394,7 @@
+         !sgpu_stock_check32(p,SG_GPU,SG_PFP_BASE,SGPU_PFP_VA) ||
+         !sgpu_stock_check32(p,SG_GPU,SG_PFP_BASE+4,0) ||
+         !sgpu_stock_check32(p,SG_SMMU,SG_CB,SG_CB_SCTLR_ON) ||
+-        !sgpu_stock_check32(p,SG_SMMU,SG_S2CR0,0) ||
++        !sgpu_stock_check32(p,SG_SMMU,SG_S2CR0,SG_S2CR0_HANDOFF) ||
+         !sgpu_stock_check32(p,SG_SMMU,SG_GR1_CBA2R0,1) ||
+         !sgpu_stock_check_cbar(p) ||
+         !sgpu_stock_check32(p,SG_SMMU,SG_CB_TTBCR,SG_CB_TTBCR_VAL) ||
+@@ -1959,7 +1959,7 @@
+         {SG_GPU,SG_RB_BASE,SGPU_RING_VA},{SG_GPU,SG_RB_BASE_HI,0},{SG_GPU,SG_RB_CNTL,BIT(27)|(2u<<8)|9u},
+         {SG_GPU,SG_PM4_BASE,SGPU_PM4_VA},{SG_GPU,SG_PM4_BASE+4,0},
+         {SG_GPU,SG_PFP_BASE,SGPU_PFP_VA},{SG_GPU,SG_PFP_BASE+4,0},
+-        {SG_SMMU,SG_CB,SG_CB_SCTLR_ON},{SG_SMMU,SG_S2CR0,0},{SG_SMMU,SG_GR1_CBA2R0,1},
++        {SG_SMMU,SG_CB,SG_CB_SCTLR_ON},{SG_SMMU,SG_S2CR0,SG_S2CR0_HANDOFF},{SG_SMMU,SG_GR1_CBA2R0,1},
+         {SG_SMMU,SG_CB_TTBCR,SG_CB_TTBCR_VAL},
+         {SG_SMMU,SG_CB_TTBCR2,SG_CB_TTBCR2_VAL},{SG_SMMU,SG_CB_MAIR0,SG_CB_MAIR0_VAL},{SG_SMMU,SG_CB_MAIR0+4,0},
+         {SG_SMMU,SG_CB_TTBR0,(uint32_t)p->memory.pa[0]},{SG_SMMU,SG_CB_TTBR0+4,0x10000u}};
+@@ -2586,19 +2586,19 @@
+     struct sgpu_render_arena *a = &sgpu_render_live.arena;
+     struct sgpu_render_live_result *r = &sgpu_render_live.result;
+     r->phase = SG_LIVE_TABLES;
+-    if (!sgpu_render_live_tables(false) || !sgpu_render_live_state(170,0,SG_CB_SCTLR_ON,0))
++    if (!sgpu_render_live_tables(false) || !sgpu_render_live_state(170,0,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF))
+         return sgpu_render_live_fail(SG_BAD_MEMORY);
+     trace(p, "RENDER owned link; legacy TTBR/control mappings retained", SGPU_RENDER_VA, a->memory.pages, 0);
+     /* Recheck after every diagnostic callback, before taking the CP/CB offline. */
+-    if (!sgpu_render_live_tables(false) || !sgpu_render_live_state(170,0,SG_CB_SCTLR_ON,0))
++    if (!sgpu_render_live_tables(false) || !sgpu_render_live_state(170,0,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF))
+         return sgpu_render_live_fail(SG_BAD_MEMORY);
+     r->phase = SG_LIVE_HALT;
+     a->exposed = r->exposed = true; /* conservative retention before any handoff write */
+     if (!checked_write32(p, SG_GPU, SG_ME_CNTL, SG_CP_LIVE_READBACK_MASK, SG_CP_STOP_MASK) ||
+         !poll(p, SG_GPU, SG_STATUS, SG_IDLE_MASK, 0, 10000) ||
+-        !checked_write32(p, SG_SMMU, SG_S2CR0, ~0u, SG_S2CR_FAULT) ||
++        !sgpu_stock_check32(p, SG_SMMU, SG_S2CR0, SG_S2CR0_HANDOFF) ||
+         !checked_write32(p, SG_SMMU, SG_CB, ~0u, SG_CB_SCTLR_FAULT) ||
+-        !sgpu_render_live_state(170,3,SG_CB_SCTLR_FAULT,SG_S2CR_FAULT)) return sgpu_render_live_fail(SG_BAD_SMMU);
++        !sgpu_render_live_state(170,3,SG_CB_SCTLR_FAULT,SG_S2CR0_HANDOFF)) return sgpu_render_live_fail(SG_BAD_SMMU);
+     r->phase = SG_LIVE_LINK;
+     if (!sgpu_render_live_tables(false)) return sgpu_render_live_fail(SG_BAD_MEMORY);
+     p->ops->clean(p->ops->ctx, a->memory.tables, SGPU_RENDER_TABLE_PAGES * SGPU_PAGE);
+@@ -2620,13 +2620,13 @@
+         !checked_write32(p, SG_SMMU, SG_CB_TLBSYNC, 0, 0) ||
+         !poll(p, SG_SMMU, SG_CB_TLBSTATUS, 1, 0, 10000)) return sgpu_render_live_fail(SG_TLB_TIMEOUT);
+     r->phase = SG_LIVE_ENABLE;
+-    if (!sgpu_render_live_tables(true) || !sgpu_render_live_state(170,3,SG_CB_SCTLR_FAULT,SG_S2CR_FAULT) ||
++    if (!sgpu_render_live_tables(true) || !sgpu_render_live_state(170,3,SG_CB_SCTLR_FAULT,SG_S2CR0_HANDOFF) ||
+         !checked_write32(p, SG_SMMU, SG_CB, ~0u, SG_CB_SCTLR_ON) ||
+-        !sgpu_render_live_state(170,3,SG_CB_SCTLR_ON,SG_S2CR_FAULT) ||
+-        !checked_write32(p, SG_SMMU, SG_S2CR0, ~0u, 0) ||
+-        !sgpu_render_live_state(170,3,SG_CB_SCTLR_ON,0) ||
++        !sgpu_render_live_state(170,3,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF) ||
++        !sgpu_stock_check32(p, SG_SMMU, SG_S2CR0, SG_S2CR0_HANDOFF) ||
++        !sgpu_render_live_state(170,3,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF) ||
+         !checked_write32(p, SG_GPU, SG_ME_CNTL, SG_CP_LIVE_READBACK_MASK, 0) ||
+-        !sgpu_render_live_state(170,0,SG_CB_SCTLR_ON,0)) return sgpu_render_live_fail(SG_BAD_SMMU);
++        !sgpu_render_live_state(170,0,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF)) return sgpu_render_live_fail(SG_BAD_SMMU);
+     return true;
+ }
+ 
+@@ -2671,7 +2671,7 @@
+     uint8_t *source = NULL, *destination = NULL;
+     r->phase = SG_LIVE_SUBMIT;
+     r->publish_attempted = false;
+-    if (!sgpu_render_live_tables(true) || !sgpu_render_live_state(r->wptr,0,SG_CB_SCTLR_ON,0) ||
++    if (!sgpu_render_live_tables(true) || !sgpu_render_live_state(r->wptr,0,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF) ||
+         !sgpu_render_cpu(a,1,sgpu_render_live.source.handle,0,SGPU_RENDER_BYTES,&source) ||
+         !sgpu_render_cpu(a,1,sgpu_render_live.destination.handle,0,SGPU_RENDER_BYTES,&destination))
+         return sgpu_render_live_fail(SG_BAD_MEMORY);
+@@ -2680,7 +2680,7 @@
+     uint32_t words = sgpu_render_begin(a,1,&sgpu_render_live.source,&sgpu_render_live.destination,
+         sgpu_render_live.commands,SGPU_RENDER_WORDS);
+     if (words != 73 || r->wptr > SGPU_PAGE/4 - 1 - words || !sgpu_render_live_tables(true) ||
+-        !sgpu_render_live_state(r->wptr,0,SG_CB_SCTLR_ON,0)) return sgpu_render_live_fail(SG_BAD_MEMORY);
++        !sgpu_render_live_state(r->wptr,0,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF)) return sgpu_render_live_fail(SG_BAD_MEMORY);
+     uint32_t *ring = (uint32_t *)(void *)(p->memory.va + 3 * SGPU_PAGE);
+     for (unsigned i = 0; i < words; i++) ring[r->wptr+i] = sgpu_render_live.commands[i];
+     r->sequence = a->busy;
+@@ -2691,7 +2691,7 @@
+     r->phase = SG_LIVE_FENCE;
+     if (!sgpu_render_wait(a)) return sgpu_render_live_fail(
+         a->error == SG_RENDER_TIMEOUT ? SG_COMMAND_TIMEOUT : SG_FAULT);
+-    if (!sgpu_render_live_tables(true) || !sgpu_render_live_state(r->wptr,0,SG_CB_SCTLR_ON,0))
++    if (!sgpu_render_live_tables(true) || !sgpu_render_live_state(r->wptr,0,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF))
+         return sgpu_render_live_fail(SG_BAD_MEMORY);
+     r->phase = SG_LIVE_COMPARE;
+     if (!sgpu_render_live_compare(source,destination,SGPU_RENDER_WIDTH,SGPU_RENDER_HEIGHT,SGPU_RENDER_STRIDE))
+@@ -2792,7 +2792,7 @@
+         sgpu_render_live.result.phase != SG_LIVE_DONE || !p->report ||
+         p->report->failure.kind || sgpu_render_live.arena.busy ||
+         sgpu_render_live.arena.error || !sgpu_render_live_tables(true) ||
+-        !sgpu_render_live_state(sgpu_render_live.result.wptr,0,SG_CB_SCTLR_ON,0)) return false;
++        !sgpu_render_live_state(sgpu_render_live.result.wptr,0,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF)) return false;
+     /* session_core.working already owns the persistent bootstrap report.
+      * Keep a separate UI runtime report so new first-failure records and
+      * checked consume() flags stay distinct from intentional bootstrap HELD. */
+@@ -2992,7 +2992,7 @@
+         a->bo[0].pages != SGPU_RENDER_BYTES/SGPU_PAGE ||
+         a->bo[1].pages != SGPU_RENDER_BYTES/SGPU_PAGE ||
+         a->bo[0].bytes != SGPU_RENDER_BYTES || a->bo[1].bytes != SGPU_RENDER_BYTES ||
+-        !sgpu_ui_tables(true) || !sgpu_ui_state(wptr,0,SG_CB_SCTLR_ON,0))
++        !sgpu_ui_tables(true) || !sgpu_ui_state(wptr,0,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF))
+         return sgpu_ui_fail(SG_BAD_MEMORY);
+     sgpu_ui.phase=SG_LIVE_HALT;
+     sgpu_ui.exposed=true; /* before the first handoff write; retain both imports */
+@@ -3001,9 +3001,9 @@
+      * borrowed A530/page-size constant. No TRUST/PAS/clock changes here. */
+     if (!checked_write32(p,SG_GPU,SG_ME_CNTL,SG_CP_LIVE_READBACK_MASK,SG_CP_STOP_MASK) ||
+         !poll(p,SG_GPU,SG_STATUS,SG_IDLE_MASK,0,10000) ||
+-        !checked_write32(p,SG_SMMU,SG_S2CR0,~0u,SG_S2CR_FAULT) ||
++        !sgpu_stock_check32(p,SG_SMMU,SG_S2CR0,SG_S2CR0_HANDOFF) ||
+         !checked_write32(p,SG_SMMU,SG_CB,~0u,SG_CB_SCTLR_FAULT) ||
+-        !sgpu_ui_state(wptr,3,SG_CB_SCTLR_FAULT,SG_S2CR_FAULT) || !sgpu_ui_tables(true))
++        !sgpu_ui_state(wptr,3,SG_CB_SCTLR_FAULT,SG_S2CR0_HANDOFF) || !sgpu_ui_tables(true))
+         return sgpu_ui_fail(SG_BAD_SMMU);
+     sgpu_ui.phase=SG_LIVE_LINK;
+     uint64_t *l3=(uint64_t *)(void *)(a->memory.tables+2*SGPU_PAGE);
+@@ -3021,13 +3021,13 @@
+         !poll(p,SG_SMMU,SG_CB_TLBSTATUS,1,0,10000))
+         return sgpu_ui_fail(SG_TLB_TIMEOUT);
+     sgpu_ui.phase=SG_LIVE_ENABLE;
+-    if (!sgpu_ui_tables(true) || !sgpu_ui_state(wptr,3,SG_CB_SCTLR_FAULT,SG_S2CR_FAULT) ||
++    if (!sgpu_ui_tables(true) || !sgpu_ui_state(wptr,3,SG_CB_SCTLR_FAULT,SG_S2CR0_HANDOFF) ||
+         !checked_write32(p,SG_SMMU,SG_CB,~0u,SG_CB_SCTLR_ON) ||
+-        !sgpu_ui_state(wptr,3,SG_CB_SCTLR_ON,SG_S2CR_FAULT) ||
+-        !checked_write32(p,SG_SMMU,SG_S2CR0,~0u,0) ||
+-        !sgpu_ui_state(wptr,3,SG_CB_SCTLR_ON,0) ||
++        !sgpu_ui_state(wptr,3,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF) ||
++        !sgpu_stock_check32(p,SG_SMMU,SG_S2CR0,SG_S2CR0_HANDOFF) ||
++        !sgpu_ui_state(wptr,3,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF) ||
+         !checked_write32(p,SG_GPU,SG_ME_CNTL,SG_CP_LIVE_READBACK_MASK,0) ||
+-        !sgpu_ui_state(wptr,0,SG_CB_SCTLR_ON,0) || !sgpu_ui_tables(true))
++        !sgpu_ui_state(wptr,0,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF) || !sgpu_ui_tables(true))
+         return sgpu_ui_fail(SG_BAD_SMMU);
+     return true;
+ }
+@@ -3040,7 +3040,7 @@
+     uint32_t *cmd=sgpu_render_live.commands;
+     uint32_t words=sgpu_blit_commands(cmd,SGPU_RENDER_WORDS,SGPU_MARKER_VA+768);
+     if (words!=73 || !sgpu_ui_tables(true) ||
+-        !sgpu_ui_state(sgpu_render_live.result.wptr,0,SG_CB_SCTLR_ON,0))
++        !sgpu_ui_state(sgpu_render_live.result.wptr,0,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF))
+         return sgpu_ui_fail(SG_BAD_MEMORY);
+     /* Exact proven full-buffer template: bases, pitch/extents and fence only.
+      * No raw IB, shader, swizzle, scale or alpha-blend command is admitted. */
+@@ -3100,7 +3100,7 @@
+         if (*(volatile uint32_t *)(void *)fence==a->busy &&
+             !(read32(p,SG_GPU,SG_STATUS)&SG_IDLE_MASK)) {
+             if (!sgpu_ui_tables(true) ||
+-                !sgpu_ui_state(sgpu_render_live.result.wptr,0,SG_CB_SCTLR_ON,0))
++                !sgpu_ui_state(sgpu_render_live.result.wptr,0,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF))
+                 return sgpu_ui_fail(SG_BAD_MEMORY);
+             p->ops->invalidate(p->ops->ctx,a->memory.pixels+a->bo[1].physical*SGPU_PAGE,SGPU_RENDER_BYTES);
+             a->completed=a->busy;
+@@ -3243,13 +3243,13 @@
+ static bool __attribute__((noinline)) sgpu_graphics_hw_stop(void)
+ {
+     struct probe *p=&session_core.p;uint32_t wptr=sgpu_graphics_hw.wptr;
+-    if (!sgpu_graphics_hw_tables() || !sgpu_graphics_hw_state(wptr,0,SG_CB_SCTLR_ON,0)) return sgpu_graphics_hw_fail(SG_BAD_MEMORY);
++    if (!sgpu_graphics_hw_tables() || !sgpu_graphics_hw_state(wptr,0,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF)) return sgpu_graphics_hw_fail(SG_BAD_MEMORY);
+     sgpu_graphics_hw.exposed=true;
+     if (!checked_write32(p,SG_GPU,SG_ME_CNTL,SG_CP_LIVE_READBACK_MASK,SG_CP_STOP_MASK) ||
+         !poll(p,SG_GPU,SG_STATUS,SG_IDLE_MASK,0,10000) ||
+-        !checked_write32(p,SG_SMMU,SG_S2CR0,~0u,SG_S2CR_FAULT) ||
++        !sgpu_stock_check32(p,SG_SMMU,SG_S2CR0,SG_S2CR0_HANDOFF) ||
+         !checked_write32(p,SG_SMMU,SG_CB,~0u,SG_CB_SCTLR_FAULT) ||
+-        !sgpu_graphics_hw_state(wptr,3,SG_CB_SCTLR_FAULT,SG_S2CR_FAULT) || !sgpu_graphics_hw_tables())
++        !sgpu_graphics_hw_state(wptr,3,SG_CB_SCTLR_FAULT,SG_S2CR0_HANDOFF) || !sgpu_graphics_hw_tables())
+         return sgpu_graphics_hw_fail(SG_BAD_SMMU);
+     return true;
+ }
+@@ -3259,13 +3259,13 @@
+     if (!sgpu_graphics_hw_tables() || !checked_write32(p,SG_SMMU,SG_CB_TLBIASID,0,1) ||
+         !checked_write32(p,SG_SMMU,SG_CB_TLBSYNC,0,0) ||
+         !poll(p,SG_SMMU,SG_CB_TLBSTATUS,1,0,10000))return sgpu_graphics_hw_fail(SG_TLB_TIMEOUT);
+-    if (!sgpu_graphics_hw_state(wptr,3,SG_CB_SCTLR_FAULT,SG_S2CR_FAULT) || !sgpu_graphics_hw_tables() ||
++    if (!sgpu_graphics_hw_state(wptr,3,SG_CB_SCTLR_FAULT,SG_S2CR0_HANDOFF) || !sgpu_graphics_hw_tables() ||
+         !checked_write32(p,SG_SMMU,SG_CB,~0u,SG_CB_SCTLR_ON) ||
+-        !sgpu_graphics_hw_state(wptr,3,SG_CB_SCTLR_ON,SG_S2CR_FAULT) ||
+-        !checked_write32(p,SG_SMMU,SG_S2CR0,~0u,0) ||
+-        !sgpu_graphics_hw_state(wptr,3,SG_CB_SCTLR_ON,0) ||
++        !sgpu_graphics_hw_state(wptr,3,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF) ||
++        !sgpu_stock_check32(p,SG_SMMU,SG_S2CR0,SG_S2CR0_HANDOFF) ||
++        !sgpu_graphics_hw_state(wptr,3,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF) ||
+         !checked_write32(p,SG_GPU,SG_ME_CNTL,SG_CP_LIVE_READBACK_MASK,0) ||
+-        !sgpu_graphics_hw_state(wptr,0,SG_CB_SCTLR_ON,0) || !sgpu_graphics_hw_tables())return sgpu_graphics_hw_fail(SG_BAD_SMMU);
++        !sgpu_graphics_hw_state(wptr,0,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF) || !sgpu_graphics_hw_tables())return sgpu_graphics_hw_fail(SG_BAD_SMMU);
+     return true;
+ }
+ static bool __attribute__((noinline)) sgpu_graphics_hw_begin_owned(uint32_t mode,uint32_t enabled,
+@@ -3281,7 +3281,7 @@
+     sgpu_graphics_hw.report=*saved_report;sgpu_graphics_hw.report.error=0;
+     p->report=&sgpu_graphics_hw.report;p->report->stage=SGPU_RENDER_LIVE_STAGE;
+     bool ok=false;
+-    if (!sgpu_render_live_tables(true) || !sgpu_render_live_state(sgpu_render_live.result.wptr,0,SG_CB_SCTLR_ON,0)) {
++    if (!sgpu_render_live_tables(true) || !sgpu_render_live_state(sgpu_render_live.result.wptr,0,SG_CB_SCTLR_ON,SG_S2CR0_HANDOFF)) {
+         sgpu_graphics_hw_fail(SG_BAD_MEMORY);goto done;
+     }
+     sgpu_graphics_hw.owned=*m;sgpu_graphics_hw.old_va=p->memory.va;
+@@ -3319,7 +3319,7 @@
+          * previously empty L2 slots after CP stop/SID0 fault/CB disable. */
+         struct gvm *v=&sgpu_graphics_hw.vm;
+         p->ops->clean(p->ops->ctx,v->memory.va,v->memory.bytes);
+-        if(!sgpu_graphics_hw_tables() || !sgpu_graphics_hw_state(sgpu_graphics_hw.wptr,3,SG_CB_SCTLR_FAULT,SG_S2CR_FAULT) ||
++        if(!sgpu_graphics_hw_tables() || !sgpu_graphics_hw_state(sgpu_graphics_hw.wptr,3,SG_CB_SCTLR_FAULT,SG_S2CR0_HANDOFF) ||
+             !gvm_propose_l2(v,(const uint64_t *)(const void *)(p->memory.va+SGPU_PAGE),sgpu_graphics_hw.vm_root)) {
+             sgpu_graphics_hw_fail(SG_BAD_MEMORY);goto done;
+         }
+--- a/bsd/dev/santoni_gpu_core.h
++++ b/bsd/dev/santoni_gpu_core.h
+@@ -275,7 +275,7 @@
+ #define SG_CB 0x8000u
+ #define SG_SMR0 0x800u
+ #define SG_S2CR0 0xc00u
+-#define SG_S2CR_FAULT (2u << 16) /* arm_smmu_s2cr_type: TRANS=0, BYPASS=1, FAULT=2 */
++#define SG_S2CR0_HANDOFF 0x30000000u /* inherited static-CB SID0/SID1->CB0 TRANS; HLOS stores ignored */
+ #define SG_GR1_CBAR0 0x1000u
+ #define SG_GR1_CBA2R0 0x1800u
+ #define SG_CB_ACTLR (SG_CB + 0x04u)
